@@ -23,7 +23,7 @@ from dataclasses import (  # type: ignore[attr-defined]
     fields,
 )
 from functools import wraps
-from types import MemberDescriptorType
+from types import FunctionType, MemberDescriptorType, MethodType
 
 from . import _hot
 from ._static import Analysis, ClassInfo
@@ -193,10 +193,10 @@ class Tracker:
                 self._by_module.setdefault(key[0], []).append(key)
         self._definitions = dict(self.pending)
         self._has_local_classes = any("<locals>" in q.split(".") for _, q in self.pending)
-        self._method_owners: dict[str, tuple[str, str]] = {}
+        self._method_owners: dict[str, dict[str, tuple[str, str]]] = {}
         for key, info in self.pending.items():
             for mq in info.method_qualnames:
-                self._method_owners.setdefault(mq, key)
+                self._method_owners.setdefault(mq, {})[os.path.abspath(info.file)] = key
         # A record identifies each instrumented class. None marks an attempted patch.
         self._state: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
         # Most calls involve the same few unrelated types. A bounded set avoids
@@ -220,18 +220,12 @@ class Tracker:
         """(matched pending key, ClassInfo) for cls, or (None, None)."""
         key = self._key(cls)
         definitions = self.pending if pending_only else self._definitions
-        info = definitions.get(key)
-        if info is not None:
-            return key, info
-        # fall back to matching the class's source file
         module = sys.modules.get(key[0])
         path = getattr(module, "__file__", None) if module else None
         if path:
-            fkey = self._by_file.get((os.path.abspath(path), key[1]))
-            if fkey is not None:
-                info = definitions.get(fkey)
-                if info is not None:
-                    return fkey, info
+            key = self._by_file.get((os.path.abspath(path), key[1]))
+        if key is not None and (info := definitions.get(key)) is not None:
+            return key, info
         return None, None
 
     def _mro_has_pending(self, cls) -> bool:
@@ -364,21 +358,19 @@ class Tracker:
                 self._consider(type(arg0))          # method / plain call
         if not self._method_owners:
             return
-        q = getattr(callable_, "__qualname__", None)
-        if q is None:
-            q = getattr(getattr(callable_, "__func__", None), "__qualname__", None)
-        owner_key = self._method_owners.get(q)
+        func = callable_.__func__ if isinstance(callable_, MethodType) else callable_
+        if not isinstance(func, FunctionType):
+            return
+        function_code = func.__code__
+        owners = self._method_owners.get(function_code.co_qualname)
+        owner_key = owners.get(os.path.abspath(function_code.co_filename)) if owners else None
         if owner_key is not None:
-            self._consider_method_owner(owner_key, arg0)
+            self._consider_method_owner(owner_key, func.__module__, arg0)
 
-    def _consider_method_owner(self, owner_key, arg0):
+    def _consider_method_owner(self, owner_key, module, arg0):
         """Resolve the class for static or unbound calls without a receiver."""
-        owner = self._resolve(owner_key)
-        if owner is None:
-            twin = self._twin.get(owner_key)
-            if twin is not None:
-                owner = self._resolve(twin)
-        if owner is None:
+        owner = self._resolve((module, owner_key[1]))
+        if owner is None or self._info_for(owner, pending_only=False)[1] is not self._definitions[owner_key]:
             return
         try:
             static_call = (arg0 is _MISSING

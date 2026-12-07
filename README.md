@@ -50,7 +50,10 @@ installed, run your test suite with:
 
 With pytest-xdist, workers send field evidence to the controller. A read on
 any worker clears the finding. The controller applies the failure threshold
-after merging all workers.
+after merging all workers. If a worker exits without reporting, the controller
+still shows provisional findings from available evidence and sets `complete` to
+`false` in its JSON report. Provisional findings do not trigger
+`--unused-attrs-fail`.
 
 Findings appear in an `unused attributes` section of the terminal summary.
 Options:

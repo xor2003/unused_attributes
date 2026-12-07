@@ -67,7 +67,7 @@ def pytest_testnodedown(node, error):
     config = node.config
     if hasattr(config, "_unused_attrs_workers"):
         config._unused_attrs_workers.append(
-            None if error else getattr(node, "workeroutput", {}).get("unused_attrs"))
+            None if error else (getattr(node, "workeroutput", None) or {}).get("unused_attrs"))
 
 
 def _merge_workers(result, workers, root):
@@ -100,10 +100,11 @@ def pytest_sessionfinish(session, exitstatus):
         _merge_workers(result, workers, root)
     outdir = config.getoption("--unused-attrs-report-dir")
     is_worker = hasattr(config, "workerinput")
+    complete = None not in workers
     if outdir or is_worker:
         wid = config.workerinput["workerid"] if is_worker else "controller"
         payload = {
-            "worker": wid, "lines": result.lines, "notes": result.notes,
+            "worker": wid, "complete": complete, "lines": result.lines, "notes": result.notes,
             "exercised": result.exercised, "unexercised": result.unexercised,
             "uninstantiated": result.uninstantiated,
             "evidence": [[os.path.relpath(path, root), line, name, owner, flags]
@@ -116,7 +117,7 @@ def pytest_sessionfinish(session, exitstatus):
             os.makedirs(outdir, exist_ok=True)
             with open(os.path.join(outdir, f"{wid}.json"), "w") as fh:
                 json.dump(payload, fh)
-    if (not is_worker and not exitstatus and None not in workers
+    if (not is_worker and not exitstatus and complete
             and result.lines and config.getoption("--unused-attrs-fail")):
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
@@ -128,8 +129,10 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
     result = tracker.finish()
     terminalreporter.section("unused attributes")
     if None in config._unused_attrs_workers:
-        terminalreporter.line("Incomplete results: missing worker evidence")
-        return
+        terminalreporter.line(
+            "Incomplete results: missing worker evidence. Findings are provisional.")
+        if not result.lines:
+            return
     if config.getoption("verbose", 0) > 0:
         for note in result.notes:
             terminalreporter.line(note)

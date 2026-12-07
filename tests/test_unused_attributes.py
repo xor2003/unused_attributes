@@ -512,3 +512,66 @@ def test_frozen_dataclass_initialized_fields(tmp_path, slots):
     findings = warnings_of(proc)
     assert len(findings) == 1
     assert "attribute 'dead'" in findings[0]
+
+
+def test_distinct_classes_with_same_method_qualname(tmp_path):
+    for module in ("first", "second"):
+        write(tmp_path, f"{module}.py", """\
+            class Item:
+                dead = 1
+                @staticmethod
+                def touch():
+                    pass
+            """)
+    script = write(tmp_path, "prog.py", """\
+        import first
+        import second
+        from unused_attributes import Tracker, analyze
+
+        class Pending:
+            unused = 1
+
+        tracker = Tracker(analyze("."))
+        tracker.start()
+        second.Item.touch()
+        """)
+    env = dict(os.environ, PYTHONPATH=PKG)
+    proc = subprocess.run([sys.executable, str(script)], cwd=tmp_path, env=env,
+                          capture_output=True, text=True, check=True)
+    findings = warnings_of(proc)
+    assert len(findings) == 1 and "second.py:" in findings[0]
+
+
+def test_xdist_crash_preserves_partial_evidence(tmp_path):
+    pytest.importorskip("xdist")
+    write(tmp_path, "app.py", """\
+        class Item:
+            def __init__(self):
+                self.dead = 1
+        """)
+    write(tmp_path, "test_app.py", """\
+        import os
+        from pathlib import Path
+        import time
+        from app import Item
+
+        def test_crash():
+            deadline = time.monotonic() + 10
+            while not Path("observed").exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            os._exit(7)
+
+        def test_observe():
+            Item()
+            Path("observed").touch()
+        """)
+    reports = tmp_path / "reports"
+    proc = run_pytest(tmp_path, "-n", "2", "--max-worker-restart=0",
+                      "--unused-attrs", "--unused-attrs-fail",
+                      "--unused-attrs-report-dir", str(reports))
+    assert proc.returncode == pytest.ExitCode.TESTS_FAILED, proc.stdout + proc.stderr
+    assert "Findings are provisional" in proc.stdout
+    assert "attribute 'dead'" in proc.stdout
+    report = json.loads((reports / "controller.json").read_text())
+    assert report["complete"] is False
+    assert any(row[2] == "dead" for row in report["evidence"])
