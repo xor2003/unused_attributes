@@ -483,3 +483,32 @@ def test_pytest_module_regex(tmp_path):
     proc = run_pytest(tmp_path, "--unused-attrs", "--unused-attrs-exclude-module", "[")
     assert proc.returncode == pytest.ExitCode.USAGE_ERROR
     assert "invalid module exclusion regex" in proc.stderr
+
+
+@pytest.mark.parametrize("slots", [False, True])
+def test_frozen_dataclass_initialized_fields(tmp_path, slots):
+    write(tmp_path, "prog.py", f"""\
+        from __future__ import annotations
+        from dataclasses import dataclass, field, FrozenInstanceError, InitVar
+
+        @dataclass(frozen=True, slots={slots})
+        class Item:
+            live: int
+            dead: int
+            deferred: int = field(init=False)
+            temporary: InitVar[int] = 0
+
+        obj = Item(1, 2)
+        assert obj.live == 1
+        try:
+            obj.dead = 3
+        except FrozenInstanceError:
+            pass
+        else:
+            raise AssertionError("frozen field became writable")
+        """)
+    proc = run_tool(tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    findings = warnings_of(proc)
+    assert len(findings) == 1
+    assert "attribute 'dead'" in findings[0]

@@ -12,10 +12,18 @@ from __future__ import annotations
 
 import atexit
 import importlib.abc
+import inspect
 import os
 import sys
 import weakref
-from dataclasses import dataclass, field
+from dataclasses import (
+    _FIELD_INITVAR,  # type: ignore[attr-defined]
+    dataclass,
+    field,
+    fields,
+)
+from functools import wraps
+from types import MemberDescriptorType
 
 from . import _hot
 from ._static import Analysis, ClassInfo
@@ -73,6 +81,46 @@ class Report:
                 self.notes.append(f"{filename}:{line}: {label}: possible indirect read")
             else:
                 self.lines.append(f"{filename}:{line}: V101: {label} was never read")
+
+
+def _track_frozen_init(cls, counts, writes):
+    params = getattr(cls, "__dataclass_params__", None)
+    if params is None or not params.frozen:
+        return
+    stored_fields = {item.name for item in fields(cls)} & counts.keys()
+    # Use the dataclass classification for postponed annotations as well.
+    for name, item in cls.__dataclass_fields__.items():
+        if name in counts and item._field_type is _FIELD_INITVAR:
+            counts[name] &= ~_CLASS_BOUND
+    if not stored_fields:
+        return
+    slots = {
+        name: descriptor for name in stored_fields
+        if isinstance(descriptor := inspect.getattr_static(cls, name, None),
+                      MemberDescriptorType)
+    }
+    # Frozen initializers bypass the setattr wrapper via object.__setattr__.
+    # Class defaults and unpopulated slots alone are not instance writes.
+    for name in stored_fields:
+        counts[name] &= ~_CLASS_BOUND
+    original = cls.__init__
+
+    @wraps(original)
+    def __init__(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        try:
+            namespace = object.__getattribute__(self, "__dict__")
+        except AttributeError:
+            namespace = {}
+        writes.update(stored_fields.intersection(namespace))
+        for name, descriptor in slots.items():
+            try:
+                descriptor.__get__(self, type(self))
+            except AttributeError:
+                continue
+            writes.add(name)
+
+    cls.__init__ = __init__
 
 
 class _CandidateFinder(importlib.abc.MetaPathFinder):
@@ -249,6 +297,7 @@ class Tracker:
             if matched_key is not None:
                 self._pop_key(matched_key)
             return None
+        _track_frozen_init(cls, counts, writes)
         rec = _Record(cls=cls, counts=counts, sites=sites, reads=reads, writes=writes,
                       instantiated=instantiated)
         self._state[cls] = rec
