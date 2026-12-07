@@ -404,3 +404,63 @@ def test_script_ignore(tmp_path):
     assert proc.returncode == 0, proc.stderr
     findings = warnings_of(proc)
     assert len(findings) == 1 and "'dead'" in findings[0]
+
+
+def test_exclude_module_keeps_external_reads(tmp_path):
+    pkg = tmp_path / "generated"
+    pkg.mkdir()
+    write(pkg, "__init__.py", "")
+    write(pkg, "model.py", """\
+        class Generated:
+            def __init__(self):
+                self.unused = 1
+        def consume(obj):
+            obj.external_write = 3
+            return obj.live + type(obj).default
+        """)
+    write(tmp_path, "generated_extra.py", """\
+        class Neighbor:
+            def __init__(self):
+                self.keep = 1
+        """)
+    write(tmp_path, "prog.py", """\
+        from generated.model import Generated, consume
+        from generated_extra import Neighbor
+        class Item:
+            default = 2
+            def __init__(self):
+                self.live = 1
+                self.dead = 1
+        Generated()
+        assert "__getattribute__" not in vars(Generated)
+        Neighbor()
+        assert consume(Item()) == 3
+        """)
+    proc = run_tool(tmp_path, "--unused-attrs-exclude-module", "generated", "prog.py")
+    assert proc.returncode == 0, proc.stderr
+    lines = warnings_of(proc)
+    assert len(lines) == 2
+    assert any("attribute 'dead'" in line for line in lines)
+    assert any("attribute 'keep'" in line for line in lines)
+
+
+def test_static_cache_uses_content_and_recovers_from_corruption(tmp_path, monkeypatch):
+    from unused_attributes import _static
+
+    path = write(tmp_path, "app.py", "class A:\n    value = 1\n")
+    cache = _static.prepare_cache(tmp_path / "cache")
+    root = str(tmp_path)
+    original = _static.analyze(root, cache_dir=cache)
+    with monkeypatch.context() as patch:
+        def unexpected_parse(*args, **kwargs):
+            pytest.fail("cached source was parsed again")
+        patch.setattr(_static.ast, "parse", unexpected_parse)
+        assert _static.analyze(root, cache_dir=cache) == original
+    stat = path.stat()
+    path.write_text(path.read_text().replace("value", "other"))
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    refreshed = _static.analyze(root, cache_dir=cache)
+    assert refreshed != original
+    assert refreshed == _static.analyze(root)
+    next(cache.iterdir()).write_bytes(b"{")
+    assert _static.analyze(root, cache_dir=cache) == refreshed

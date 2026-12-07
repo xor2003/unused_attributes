@@ -5,8 +5,8 @@ attribute) are instrumented.  Instrumentation is triggered lazily by
 ``sys.monitoring`` CALL events -- patching a class when it is instantiated
 or when one of its methods is first called -- and eagerly by a meta-path
 import hook for module-level classes.  Monitoring disables itself once
-every pending candidate has been seen, so steady-state overhead is a
-single WeakKeyDictionary probe per Python call.
+every pending candidate has been seen unless local classes can be recreated.
+Attribute wrappers continue to collect evidence on instrumented classes.
 """
 from __future__ import annotations
 
@@ -39,7 +39,8 @@ class _Record:
     cls: type
     counts: dict
     sites: dict
-    indirect: set[str]
+    reads: set[str]
+    writes: set[str]
     instantiated: bool = False
 
 
@@ -58,7 +59,7 @@ class Report:
     def observe(self, site, flags):
         filename, line, name, owner = site
         key = (filename, line, _norm_display(name))
-        if any(fnmatchcase(key[2], pattern) or fnmatchcase(f"{owner}.{key[2]}", pattern)
+        if self.ignore and any(fnmatchcase(key[2], pattern) or fnmatchcase(f"{owner}.{key[2]}", pattern)
                for pattern in self.ignore):
             return
         previous_owner, previous_flags = self.evidence.get(key, (owner, 0))
@@ -119,6 +120,7 @@ class _CandidateFinder(importlib.abc.MetaPathFinder):
 class Tracker:
     def __init__(self, analysis: Analysis, script_module: str = "__main__",
                  verbose: bool = False, ignore: tuple[str, ...] = ()):
+        self._excluded_files = analysis.excluded_files
         self.ignore = ignore
         self.verbose = verbose
         self._script_module = script_module
@@ -152,9 +154,12 @@ class Tracker:
         for key, info in self.pending.items():
             for mq in info.method_qualnames:
                 self._method_owners.setdefault(mq, key)
-        # cls -> _Record for instrumented classes, cls -> None once decided
-        # irrelevant; a single WeakKeyDictionary probe per monitored call
+        # A record identifies each instrumented class. None marks an attempted patch.
         self._state: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+        # Most calls involve the same few unrelated types. A bounded set avoids
+        # constructing a weak reference for each such call without retaining
+        # every short-lived type that an application creates.
+        self._irrelevant: set[type] = set()
         self.records: list[_Record] = []
         self._finder = _CandidateFinder(self)
         self._tool_id: int | None = None
@@ -242,13 +247,14 @@ class Tracker:
         matched_key, _ = self._info_for(cls)
         counts, sites = self._seed(cls)
         owner = getattr(cls, "__qualname__", getattr(cls, "__name__", "?"))
-        indirect: set[str] = set()
-        if not _hot.install(cls, counts, sites, owner, indirect, self._root_prefix):
+        reads: set[str] = set()
+        writes: set[str] = set()
+        if not _hot.install(cls, counts, sites, owner, reads, writes, self._root_prefix):
             # cannot instrument this class; do not keep waiting for it
             if matched_key is not None:
                 self._pop_key(matched_key)
             return None
-        rec = _Record(cls=cls, counts=counts, sites=sites, indirect=indirect,
+        rec = _Record(cls=cls, counts=counts, sites=sites, reads=reads, writes=writes,
                       instantiated=instantiated)
         self._state[cls] = rec
         self.records.append(rec)
@@ -257,6 +263,8 @@ class Tracker:
         return rec
 
     def _consider(self, cls, constructing=False):
+        if cls in self._irrelevant:
+            return
         try:
             state = self._state[cls]
         except KeyError:
@@ -267,7 +275,9 @@ class Tracker:
             return
         _, info = self._info_for(cls, pending_only=False)
         if info is None and not self._mro_has_pending(cls):
-            self._state[cls] = None     # irrelevant; stop reconsidering it
+            if len(self._irrelevant) >= 512:
+                self._irrelevant.clear()
+            self._irrelevant.add(cls)
             return
         if not constructing and self._resolve(self._key(cls)) is not cls:
             # still being decorated (or function-local): leave undecided so
@@ -308,19 +318,17 @@ class Tracker:
                 self._consider(arg0)                # classmethod-style
             else:
                 self._consider(type(arg0))          # method / plain call
-        if self._method_owners:
-            self._consider_method_owner(callable_, arg0)
-
-    def _consider_method_owner(self, callable_, arg0):
-        """staticmethod calls carry neither self nor cls; resolve the owner
-        via the callable's qualname and mark it exercised."""
+        if not self._method_owners:
+            return
         q = getattr(callable_, "__qualname__", None)
         if q is None:
-            func = getattr(callable_, "__func__", None)
-            q = getattr(func, "__qualname__", None)
-        owner_key = self._method_owners.get(q) if q else None
-        if owner_key is None:
-            return
+            q = getattr(getattr(callable_, "__func__", None), "__qualname__", None)
+        owner_key = self._method_owners.get(q)
+        if owner_key is not None:
+            self._consider_method_owner(owner_key, arg0)
+
+    def _consider_method_owner(self, owner_key, arg0):
+        """Resolve the class for static or unbound calls without a receiver."""
         owner = self._resolve(owner_key)
         if owner is None:
             twin = self._twin.get(owner_key)
@@ -392,18 +400,22 @@ class Tracker:
         report = Report(ignore=self.ignore)
         for rec in self.records:
             cname = f"{rec.cls.__module__}.{rec.cls.__qualname__}"
-            active = rec.instantiated or any(
-                flags & _hot.WRITTEN for flags in rec.counts.values())
+            active = rec.instantiated or bool(rec.writes)
+            indirect = not rec.reads.isdisjoint(_hot.INDIRECT_NAMES)
             if active:
                 report.exercised.append(cname)
             else:
                 report.uninstantiated.append(cname)
             for name, flags in rec.counts.items():
-                if rec.indirect:
+                if name in rec.reads:
+                    flags |= _hot.READ
+                if indirect:
                     flags |= _hot.INDIRECT
-                if active and flags & _CLASS_BOUND:
+                if name in rec.writes or (active and flags & _CLASS_BOUND):
                     flags |= _hot.WRITTEN
-                report.observe(rec.sites[name], flags)
+                site = rec.sites[name]
+                if site[0] not in self._excluded_files:
+                    report.observe(site, flags)
         report.unexercised = sorted({f"{m}.{q}" for m, q in self.pending})
         report.render()
         self._result = report

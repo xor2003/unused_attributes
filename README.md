@@ -14,11 +14,10 @@ works in two stages:
    `self.__dict__` / `vars(self)` bulk introspection, ...). Attributes
    with known direct reads are excluded from warnings.
 2. **Runtime pass.** Runs your program under `sys.monitoring` and patches
-   `__getattribute__` / `__setattr__` **only on the remaining candidate
-   classes**, recording successful reads and writes. Monitoring disables itself
-   once all candidates have been seen unless a factory can create local classes again, and attributes are deduplicated by
-   their definition site across the class hierarchy (a base-class attribute
-   read through a subclass instance counts as used).
+   `__getattribute__` and `__setattr__` on candidate classes. Each wrapper
+   records the first successful access needed for the report. Call monitoring
+   stops once all candidates have been seen unless a factory can create more
+   local classes. A read on a subclass counts at the field’s definition site.
 
 ## Usage
 
@@ -65,6 +64,13 @@ Options:
   failure threshold. Repeat for multiple patterns. Quote shell globs, e.g.
   `pytest --unused-attrs --unused-attrs-ignore "_framework_*" --unused-attrs-ignore "Model.metadata"`.
   The script runner accepts the same option before the script path.
+* `--unused-attrs-exclude-module MODULE` — exclude classes and write sites in a
+  module or an entire package. Names are relative to the analysis root. With
+  `--unused-attrs-root src`, use `--unused-attrs-exclude-module app.generated`
+  for `src/app/generated/`. The script runner also accepts this repeatable
+  option. Instance reads from excluded callers still count. Where tracked
+  classes have class-level fields, the scanner also checks excluded source
+  for attribute reads.
 * `--unused-attrs-report-dir DIR` — write worker and controller JSON reports
 * `-v` — include unobserved assignments, possible indirect reads and unexercised classes
 
@@ -89,6 +95,17 @@ reported 56 never-read attributes.
 
   Check the loaded path from outside the checkout. A native extension ends
   in `.so` or `.pyd`.
+
+For a few fields managed by a framework, use `--unused-attrs-ignore` to keep
+checking the rest of each class. Attribute ignores filter the report after
+tracking, so they save little runtime. For generated or vendored packages, use
+`--unused-attrs-exclude-module` to reduce class discovery and instrumentation.
+Set `--unused-attrs-root` to the source directory you want to analyze.
+
+Pytest caches per-file static analysis in its cache directory. File contents,
+the Python version and the analyzer implementation determine reuse. Runtime
+reads and writes are collected anew on every run. `pytest --cache-clear`
+forces a fresh scan and `-p no:cacheprovider` disables the cache.
 
 One project reported 8.4% overhead with Python wrappers and 7.2% with
 Cython, a 1.1% reduction in total instrumented time. On CPython 3.12.3,

@@ -13,7 +13,7 @@ import os
 import pytest
 
 from ._runtime import Tracker
-from ._static import analyze
+from ._static import analyze, prepare_cache
 
 
 def pytest_addoption(parser, pluginmanager):
@@ -27,6 +27,8 @@ def pytest_addoption(parser, pluginmanager):
                          "read during the test run")
     group.addoption("--unused-attrs-root", metavar="DIR", default=None,
                     help="source tree to analyze (default: pytest rootdir)")
+    group.addoption("--unused-attrs-exclude-module", action="append", default=[],
+                    metavar="MODULE", help="exclude a root-relative module or package (repeatable)")
     group.addoption("--unused-attrs-ignore", action="append", default=[], metavar="GLOB",
                     help="ignore matching attribute names or Class.attribute paths (repeatable)")
     group.addoption("--unused-attrs-fail", action="store_true",
@@ -43,7 +45,14 @@ def pytest_configure(config):
         return
     root = config.getoption("--unused-attrs-root") or str(config.rootdir)
     verbose = config.getoption("verbose", 0) > 0
-    tracker = Tracker(analyze(root), verbose=verbose,
+    excluded = tuple(config.getoption("--unused-attrs-exclude-module"))
+    cache_dir = None
+    if getattr(config, "cache", None) is not None:
+        try:
+            cache_dir = prepare_cache(config.cache.mkdir("unused_attributes"))
+        except OSError:
+            pass  # Continue with an uncached scan.
+    tracker = Tracker(analyze(root, exclude_modules=excluded, cache_dir=cache_dir), verbose=verbose,
                       ignore=tuple(config.getoption("--unused-attrs-ignore")))
     tracker.start(register_exit=False)
     config._unused_attrs_tracker = tracker

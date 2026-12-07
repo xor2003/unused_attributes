@@ -20,9 +20,10 @@ def _unwrap(fn):
 READ = 1
 WRITTEN = 2
 INDIRECT = 4
+INDIRECT_NAMES = frozenset({"__dict__", "__reduce__", "__reduce_ex__", "__getstate__"})
 
 
-def install(cls, counts, sites, owner, indirect, root=""):
+def install(cls, counts, sites, owner, reads, writes, root=""):
     """Patch cls.__getattribute__ / cls.__setattr__ to track attribute use.
 
     counts: dict attr_name -> access flags (pre-seeded by the caller)
@@ -38,18 +39,22 @@ def install(cls, counts, sites, owner, indirect, root=""):
     except AttributeError:
         return False
 
-    def __getattribute__(self, name, _counts=counts, _orig=orig_get):
+    unread = {name for name, flags in counts.items() if not flags & READ}
+    unread.update(INDIRECT_NAMES)
+
+    def __getattribute__(self, name, _unread=unread, _orig=orig_get):
         value = _orig(self, name)
-        if name in _counts:
-            _counts[name] |= READ
-        if name in ("__dict__", "__reduce__", "__reduce_ex__", "__getstate__"):
-            indirect.add(name)
+        if name in _unread:
+            reads.add(name)
+            _unread.discard(name)
         return value
 
     def __setattr__(self, name, value,
                     _counts=counts, _sites=sites, _orig=orig_set,
                     _owner=owner, _me=__file__, _root=root):
         result = _orig(self, name, value)
+        if name in writes:
+            return result
         if name not in _counts:
             # compiled versions of this module leave no Python frame, so
             # walk to the first frame outside this file
@@ -57,11 +62,12 @@ def install(cls, counts, sites, owner, indirect, root=""):
             while frame.f_code.co_filename == _me:
                 frame = frame.f_back
             fname = frame.f_code.co_filename
-            if not _root or fname.startswith(_root):
-                _counts[name] = 0
-                _sites[name] = (fname, frame.f_lineno, name, _owner)
-        if name in _counts:
-            _counts[name] |= WRITTEN
+            if _root and not fname.startswith(_root):
+                return result
+            _counts[name] = 0
+            _sites[name] = (fname, frame.f_lineno, name, _owner)
+            unread.add(name)
+        writes.add(name)
         return result
 
     __getattribute__.__ua_orig__ = orig_get

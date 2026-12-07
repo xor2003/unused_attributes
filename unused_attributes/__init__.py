@@ -31,6 +31,8 @@ def main(argv=None):
                         help="arguments passed to the script")
     parser.add_argument("--root", default=None,
                         help="source tree to analyze (default: script dir)")
+    parser.add_argument("--unused-attrs-exclude-module", action="append", default=[],
+                        metavar="MODULE", help="exclude a root-relative module or package")
     parser.add_argument("--unused-attrs-ignore", action="append", default=[], metavar="GLOB",
                         help="ignore matching attribute names or Class.attribute paths (repeatable)")
     parser.add_argument("-v", "--verbose", action="store_true")
@@ -42,7 +44,7 @@ def main(argv=None):
     script_dir = os.path.dirname(script)
     root = os.path.abspath(args.root) if args.root else script_dir
 
-    analysis = analyze(root)
+    analysis = analyze(root, exclude_modules=tuple(args.unused_attrs_exclude_module))
     script_module = _module_name(script, root)
     tracker = Tracker(analysis, script_module=script_module,
                       verbose=args.verbose, ignore=tuple(args.unused_attrs_ignore))

@@ -10,8 +10,13 @@ The runtime pass then only has to verify the remaining candidates.
 from __future__ import annotations
 
 import ast
+import hashlib
+import json
 import os
+import sys
+import tempfile
 from dataclasses import dataclass, field
+from pathlib import Path
 
 _SKIP_DIRS = {
     ".git", ".hg", ".svn", ".tox", ".nox", ".venv", "venv", "env",
@@ -62,6 +67,7 @@ class Analysis:
     root: str = ""
     classes: dict[str, dict[str, ClassInfo]] = field(default_factory=dict)
     global_attr_reads: set[str] = field(default_factory=set)
+    excluded_files: set[str] = field(default_factory=set)
 
     def candidates(self) -> dict[tuple[str, str], ClassInfo]:
         """Classes that have at least one written attribute."""
@@ -205,7 +211,7 @@ class _Visitor(ast.NodeVisitor):
         if in_class:
             owner = self._enclosing_class()
             if owner is not None:
-                # also staticmethods: the qualname still identifies the class
+                # Static and unbound calls may have no matching receiver.
                 self._class_info(owner).method_qualnames.add(
                     self.stack[-1]["qualname"])
         for default in node.args.defaults + node.args.kw_defaults:
@@ -267,7 +273,6 @@ class _Visitor(ast.NodeVisitor):
                                        class_level=True)
             elif isinstance(node.ctx, (ast.Load, ast.Del)):
                 self._record_read(qualname, node.id)
-        self.generic_visit(node)
 
     def visit_AugAssign(self, node: ast.AugAssign):
         # "self.x += 1" both reads and writes x
@@ -338,17 +343,83 @@ def iter_python_files(root: str):
                 yield os.path.join(dirpath, name)
 
 
-def analyze_file(path: str, module: str, analysis: Analysis):
-    with open(path, "r", encoding="utf-8") as f:
-        source = f.read()
-    tree = ast.parse(source, filename=path)
-    visitor = _Visitor(module, path)
-    visitor.visit(tree)
-    analysis.classes.setdefault(module, {}).update(visitor.classes)
-    analysis.global_attr_reads |= visitor.global_reads
+def _restore(rows, module, path):
+    classes = {}
+    for name, line, writes, reads, methods, bulk, dataclass_type in rows:
+        sites = {key: AttrSite(path, lineno, display, level)
+                 for key, lineno, display, level in writes}
+        classes[name] = ClassInfo(module=module, qualname=name, file=path, line=line,
+                                  written=sites, statically_read=set(reads),
+                                  method_qualnames=set(methods), bulk_introspected=bulk,
+                                  is_dataclass=dataclass_type)
+    return classes
 
 
-def analyze(root: str, skip: frozenset[str] = frozenset()) -> Analysis:
+def _save(cache_file, digest, classes, reads):
+    rows = []
+    for info in classes.values():
+        writes = [[key, site.line, site.display, site.class_level]
+                  for key, site in info.written.items()]
+        rows.append([info.qualname, info.line, writes, sorted(info.statically_read),
+                     sorted(info.method_qualnames), info.bulk_introspected,
+                     info.is_dataclass])
+    # Workers may scan the same file concurrently. Publish only complete JSON.
+    fd, name = tempfile.mkstemp(dir=cache_file.parent)
+    temp_path = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump([digest, rows, sorted(reads)], stream)
+        temp_path.replace(cache_file)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def _file_facts(path, module, cache_dir, reads_only=False):
+    source = Path(path).read_bytes()
+    if cache_dir is not None:
+        key = hashlib.sha256(os.fsencode(path) + bytes([reads_only])).hexdigest()
+        cache_file = cache_dir / key
+        digest = hashlib.sha256(source).hexdigest()
+        try:
+            saved_digest, rows, reads = json.loads(cache_file.read_bytes())
+            if saved_digest == digest:
+                return _restore(rows, module, path), set(reads)
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+
+    tree = ast.parse(source.decode("utf-8"), filename=path)
+    if reads_only:
+        classes = {}
+        reads = {node.attr for node in ast.walk(tree)
+                 if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load)}
+    else:
+        visitor = _Visitor(module, path)
+        visitor.visit(tree)
+        classes, reads = visitor.classes, visitor.global_reads
+    if cache_dir is not None:
+        try:
+            _save(cache_file, digest, classes, reads)
+        except OSError:
+            pass  # An unwritable cache must not change the analysis.
+    return classes, reads
+
+
+def prepare_cache(directory: Path) -> Path:
+    # Rule changes and Python AST changes invalidate all cached file facts.
+    version = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]
+    directory = directory / f"{sys.implementation.cache_tag}-{version}"
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+
+def analyze_file(path: str, module: str, analysis: Analysis, cache_dir=None):
+    classes, reads = _file_facts(path, module, cache_dir)
+    analysis.classes.setdefault(module, {}).update(classes)
+    analysis.global_attr_reads.update(reads)
+
+
+def analyze(root: str, skip: frozenset[str] = frozenset(), *,
+            exclude_modules: tuple[str, ...] = (), cache_dir: Path | None = None) -> Analysis:
     """Analyze every .py file under *root*; returns class-level findings."""
     root = os.path.abspath(root)
     # never instrument the tool's own modules
@@ -357,11 +428,23 @@ def analyze(root: str, skip: frozenset[str] = frozenset()) -> Analysis:
     for path in iter_python_files(root):
         if path in skip or path.startswith(own_pkg):
             continue
+        module = _module_name(path, root)
+        if any(module == prefix or module.startswith(prefix + ".") for prefix in exclude_modules):
+            analysis.excluded_files.add(path)
+            continue
         try:
-            analyze_file(path, _module_name(path, root), analysis)
+            analyze_file(path, module, analysis, cache_dir)
         except (SyntaxError, OSError, UnicodeDecodeError):
             continue
-    # second pass: bulk introspection & class-level attribute reads
+    # C.x bypasses instance wrappers. Preserve evidence from excluded callers.
+    if any(site.class_level for classes in analysis.classes.values()
+           for info in classes.values() for site in info.written.values()):
+        for path in analysis.excluded_files:
+            try:
+                _, reads = _file_facts(path, "", cache_dir, reads_only=True)
+                analysis.global_attr_reads.update(reads)
+            except (SyntaxError, OSError, UnicodeDecodeError):
+                continue
     for module_classes in analysis.classes.values():
         for info in module_classes.values():
             for mangled, site in info.written.items():
