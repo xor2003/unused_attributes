@@ -94,7 +94,7 @@ reported 56 never-read attributes.
 
 Add `# noqa: V101` on the assignment line reported by the checker to
 suppress a framework-managed field. `V101` is Vulture’s unused-attribute
-code. Deadcode’s `# noqa: DC05`, the former `# noqa: W001`, and plain
+code. Deadcode’s `# noqa: DC05` and plain
 `# noqa` also suppress it.
 Use module regexes to reduce discovery and instrumentation for whole packages.
 

@@ -398,7 +398,6 @@ def test_script_ignore(tmp_path):
         class Model:
             def __init__(self):
                 self.framework = 1  # noqa: DC05
-                self.legacy = 1  # noqa: W001
                 self.dead = "# noqa: V101"
         Model()
         """)
