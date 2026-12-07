@@ -16,8 +16,8 @@ import inspect
 import os
 import sys
 import weakref
-from dataclasses import (
-    _FIELD_INITVAR,  # type: ignore[attr-defined]
+from dataclasses import (  # type: ignore[attr-defined]
+    _FIELD_INITVAR,
     dataclass,
     field,
     fields,
