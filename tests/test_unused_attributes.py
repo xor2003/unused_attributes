@@ -1,7 +1,10 @@
+import importlib.metadata
 import os
 import subprocess
 import sys
 import textwrap
+
+import pytest
 
 PKG = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -39,7 +42,7 @@ def test_basic(tmp_path):
     out = warnings_of(run_tool(tmp_path))
     assert len(out) == 1
     assert "attribute 'dead' was never read" in out[0]
-    assert "used" not in out[0]
+    assert "'used'" not in out[0]
 
 
 def test_external_write_and_getattr(tmp_path):
@@ -103,8 +106,7 @@ def test_static_and_classmethod(tmp_path):
         Cm.build()
         """)
     out = warnings_of(run_tool(tmp_path))
-    assert any("'s1'" in l for l in out)
-    assert any("'c1'" in l for l in out)
+    assert out == []
 
 
 def test_imported_module(tmp_path):
@@ -190,9 +192,10 @@ def test_local_class(tmp_path):
 def run_pytest(script_dir, *extra):
     env = dict(os.environ)
     env["PYTHONPATH"] = PKG + os.pathsep + env.get("PYTHONPATH", "")
+    installed = importlib.metadata.entry_points(group="pytest11", name="unused_attributes")
+    plugin = [] if installed else ["-p", "unused_attributes.pytest_plugin"]
     return subprocess.run(
-        [sys.executable, "-m", "pytest", "-q",
-         "-p", "unused_attributes.pytest_plugin",
+        [sys.executable, "-m", "pytest", "-q", "--rootdir", str(script_dir), *plugin,
          "-p", "no:cacheprovider", *extra],
         cwd=script_dir, env=env, capture_output=True, text=True,
         check=False)
@@ -273,3 +276,83 @@ def test_slots_and_dataclass(tmp_path):
     out = warnings_of(run_tool(tmp_path))
     assert len(out) == 1
     assert "'a'" in out[0] and "class S" in out[0]
+
+def test_write_evidence_and_indirect_access(tmp_path):
+    script = write(tmp_path, "prog.py", """\
+        import pickle
+        from dataclasses import dataclass
+
+        class C:
+            def __init__(self, optional=False):
+                self.payload = 1
+                if optional:
+                    self.conditional = 1
+
+        @dataclass(frozen=True)
+        class Frozen:
+            value: int
+
+        class Serialized:
+            def __init__(self):
+                self.saved = 2
+
+        assert Frozen(1).value == 1
+        assert vars(C())["payload"] == 1
+        pickle.dumps(Serialized())
+        """)
+    proc = subprocess.run([sys.executable, "-m", "unused_attributes", "-v", str(script)],
+                          capture_output=True, text=True, check=True)
+    assert not warnings_of(proc)
+    assert "'conditional': write unobserved" in proc.stderr
+    assert "'payload': possible indirect read" in proc.stderr
+    assert "'saved': possible indirect read" in proc.stderr
+
+
+def test_xdist_merges_field_evidence(tmp_path):
+    pytest.importorskip("xdist")
+    write(tmp_path, "app.py", """\
+        class A:
+            def __init__(self):
+                self.value = 4
+        """)
+    write(tmp_path, "test_app.py", """\
+        from app import A
+        def test_write():
+            A()
+        def test_read():
+            assert A().value == 4
+        """)
+    options = ("--unused-attrs", "--unused-attrs-fail")
+    for args in [(), ("-n", "2")]:
+        proc = run_pytest(tmp_path, *options, *args)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert not warnings_of(proc)
+    with (tmp_path / "app.py").open("a") as fh:
+        fh.write("        self.dead = 1\n")
+    for args in [(), ("-n", "2")]:
+        proc = run_pytest(tmp_path, *options, *args)
+        assert proc.returncode == 1, proc.stdout + proc.stderr
+        findings = warnings_of(proc)
+        assert len(findings) == 1 and "'dead'" in findings[0]
+
+
+def test_local_factory_repeated_and_failed_access(tmp_path):
+    write(tmp_path, "prog.py", """\
+        def make():
+            class Local:
+                __slots__ = ("live", "dead")
+                def __init__(self):
+                    self.dead = self.live = 1
+                    try:
+                        self.rejected = 1
+                    except AttributeError:
+                        pass
+            return Local()
+
+        make()
+        assert make().live == 1
+        """)
+    proc = run_tool(tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    findings = warnings_of(proc)
+    assert len(findings) == 1 and "'dead'" in findings[0]

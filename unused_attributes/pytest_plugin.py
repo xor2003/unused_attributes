@@ -7,6 +7,9 @@ your tests actually exercise.
 """
 from __future__ import annotations
 
+import json
+import os
+
 import pytest
 
 from ._runtime import Tracker
@@ -23,6 +26,10 @@ def pytest_addoption(parser):
     group.addoption("--unused-attrs-fail", action="store_true",
                     help="fail the test session if never-read attributes "
                          "are found")
+    group.addoption("--unused-attrs-report-dir", metavar="DIR", default=None,
+                    help="write per-process JSON findings to DIR/<worker>.json "
+                         "(use with pytest-xdist: workers never reach the "
+                         "controller's terminal summary)")
 
 
 def pytest_configure(config):
@@ -33,6 +40,34 @@ def pytest_configure(config):
     tracker = Tracker(analyze(root), verbose=verbose)
     tracker.start(register_exit=False)
     config._unused_attrs_tracker = tracker
+    config._unused_attrs_workers = []
+    config._unused_attrs_root = os.path.abspath(root)
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_testnodedown(node, error):
+    config = node.config
+    if hasattr(config, "_unused_attrs_workers"):
+        config._unused_attrs_workers.append(
+            None if error else getattr(node, "workeroutput", {}).get("unused_attrs"))
+
+
+def _merge_workers(result, workers, root):
+    exercised = set(result.exercised)
+    unexercised = set(result.unexercised)
+    skipped = set(result.uninstantiated)
+    for worker in workers:
+        if worker is None:
+            continue
+        exercised.update(worker["exercised"])
+        unexercised.update(worker["unexercised"])
+        skipped.update(worker["uninstantiated"])
+        for path, line, name, owner, flags in worker["evidence"]:
+            result.observe((os.path.join(root, path), line, name, owner), flags)
+    result.exercised = sorted(exercised)
+    result.unexercised = sorted(unexercised - exercised - skipped)
+    result.uninstantiated = sorted(skipped - exercised)
+    result.render()
 
 
 def pytest_sessionfinish(session, exitstatus):
@@ -40,7 +75,31 @@ def pytest_sessionfinish(session, exitstatus):
     if tracker is None:
         return
     result = tracker.finish()
-    if result.lines and session.config.getoption("--unused-attrs-fail"):
+    config = session.config
+    root = config._unused_attrs_root
+    workers = config._unused_attrs_workers
+    if workers:
+        _merge_workers(result, workers, root)
+    outdir = config.getoption("--unused-attrs-report-dir")
+    is_worker = hasattr(config, "workerinput")
+    if outdir or is_worker:
+        wid = config.workerinput["workerid"] if is_worker else "controller"
+        payload = {
+            "worker": wid, "lines": result.lines, "notes": result.notes,
+            "exercised": result.exercised, "unexercised": result.unexercised,
+            "uninstantiated": result.uninstantiated,
+            "evidence": [[os.path.relpath(path, root), line, name, owner, flags]
+                         for (path, line, name), (owner, flags)
+                         in result.evidence.items()],
+        }
+        if is_worker:
+            config.workeroutput["unused_attrs"] = payload
+        if outdir:
+            os.makedirs(outdir, exist_ok=True)
+            with open(os.path.join(outdir, f"{wid}.json"), "w") as fh:
+                json.dump(payload, fh)
+    if (not is_worker and not exitstatus and None not in workers
+            and result.lines and config.getoption("--unused-attrs-fail")):
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
@@ -50,6 +109,12 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
         return
     result = tracker.finish()
     terminalreporter.section("unused attributes")
+    if None in config._unused_attrs_workers:
+        terminalreporter.line("Incomplete results: missing worker evidence")
+        return
+    if config.getoption("verbose", 0) > 0:
+        for note in result.notes:
+            terminalreporter.line(note)
     if result.lines:
         for line in result.lines:
             terminalreporter.line(line)

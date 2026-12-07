@@ -364,8 +364,6 @@ def analyze(root: str, skip: frozenset[str] = frozenset()) -> Analysis:
     # second pass: bulk introspection & class-level attribute reads
     for module_classes in analysis.classes.values():
         for info in module_classes.values():
-            if info.bulk_introspected:
-                info.statically_read |= set(info.written)
             for mangled, site in info.written.items():
                 if site.class_level and mangled in analysis.global_attr_reads:
                     # C.x style reads can't be tracked at runtime -> be lenient

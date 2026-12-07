@@ -29,6 +29,7 @@ classifiers = [
 cython = ["Cython>=3.0"]
 dev = [
     "pytest>=8",
+    "pytest-xdist",
     "ruff>=0.16",
     "mypy>=1.10",
     "lizard>=1.24",

@@ -1,7 +1,7 @@
 # Unused attributes
 
 Finds class attributes that are **assigned a value but never read** — dead
-state you can usually delete.
+state to review for removal.
 
 Unlike static dead-code checkers (vulture, etc.) which can only *guess* at
 attribute usage — and get fooled by `getattr`, `self.__dict__` access,
@@ -12,11 +12,11 @@ works in two stages:
    every `self.x = ...` / `cls.x = ...` / class-body attribute write, plus
    provable reads (`self.x` loads, `getattr(self, "x")`, `super().x`,
    `self.__dict__` / `vars(self)` bulk introspection, ...). Attributes
-   already provably read are excluded up front.
+   with known direct reads are excluded from warnings.
 2. **Runtime pass.** Runs your program under `sys.monitoring` and patches
    `__getattribute__` / `__setattr__` **only on the remaining candidate
-   classes**, counting actual reads and writes. Monitoring disables itself
-   once all candidates have been seen, and attributes are deduplicated by
+   classes**, recording successful reads and writes. Monitoring disables itself
+   once all candidates have been seen unless a factory can create local classes again, and attributes are deduplicated by
    their definition site across the class hierarchy (a base-class attribute
    read through a subclass instance counts as used).
 
@@ -49,6 +49,10 @@ installed, run your test suite with:
 
     pytest --unused-attrs
 
+With pytest-xdist, workers send field evidence to the controller. A read on
+any worker clears the finding. The controller applies the failure threshold
+after merging all workers.
+
 Findings appear in an `unused attributes` section of the terminal summary.
 Options:
 
@@ -56,7 +60,8 @@ Options:
   rootdir)
 * `--unused-attrs-fail` — fail the test session when never-read attributes
   are found
-* `-v` — list candidate classes that were never exercised
+* `--unused-attrs-report-dir DIR` — write worker and controller JSON reports
+* `-v` — include unobserved assignments, possible indirect reads and unexercised classes
 
 Without `--unused-attrs` the plugin is completely inert. If the plugin is
 not installed, load it explicitly with
@@ -74,7 +79,7 @@ reported 56 never-read attributes.
   pure-Python fallback works without it.
 
 Runtime overhead is small: only candidate classes are instrumented, the
-call monitor self-disables once every candidate has been seen, and the
+call monitor can self-disable for module-level candidates, and the
 hot path is a single dict probe per attribute access (~15% on an
 attribute-heavy microbenchmark).
 
@@ -94,8 +99,12 @@ Lint (all of these run in GitHub CI):
 * **Coverage matters.** "Never read during this run" ≠ "never read".
   Attributes in unexercised code paths may be falsely reported; classes
   that are never instantiated are listed as notes instead.
+* W001 requires a successful instance write or an observed class binding on
+  an exercised class. Reading an instance dictionary or requesting a pickle
+  state hook marks unread fields on that class as possible indirect reads.
 * Reads that bypass `__getattribute__` are invisible: `obj.__dict__["x"]`,
   `vars(obj)`, `pickle`/`copyreg` `__reduce__` internals. The static pass
-  marks obvious bulk-introspection patterns to reduce false positives.
+  recognizes common bulk-introspection patterns. A reported field may still
+  have consumers outside the instrumented run.
 * Instances created without ever calling a Python method (e.g.
   unpickled data bags that are only poked at from outside) may be missed.

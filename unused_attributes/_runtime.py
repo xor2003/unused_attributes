@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from . import _hot
 from ._static import Analysis, ClassInfo
 
+_CLASS_BOUND = 8
 _EVENTS = sys.monitoring.events
 _MISSING = sys.monitoring.MISSING
 
@@ -37,6 +38,7 @@ class _Record:
     cls: type
     counts: dict
     sites: dict
+    indirect: set[str]
     instantiated: bool = False
 
 
@@ -46,6 +48,30 @@ class Report:
     lines: list[str] = field(default_factory=list)        # "file:line: W001: ..." strings, sorted
     uninstantiated: list[str] = field(default_factory=list)  # instrumented classes with no usage
     unexercised: list[str] = field(default_factory=list)  # pending classes never seen at all
+    exercised: list[str] = field(default_factory=list)
+    evidence: dict[tuple[str, int, str], tuple[str, int]] = field(default_factory=dict)
+
+    notes: list[str] = field(default_factory=list)
+
+    def observe(self, site, flags):
+        filename, line, name, owner = site
+        key = (filename, line, _norm_display(name))
+        previous_owner, previous_flags = self.evidence.get(key, (owner, 0))
+        self.evidence[key] = (previous_owner, previous_flags | flags)
+
+    def render(self):
+        self.lines.clear()
+        self.notes = []
+        for (filename, line, name), (owner, flags) in sorted(self.evidence.items()):
+            label = f"in class {owner} attribute '{name}'"
+            if flags & _hot.READ:
+                continue
+            if not flags & _hot.WRITTEN:
+                self.notes.append(f"{filename}:{line}: {label}: write unobserved")
+            elif flags & _hot.INDIRECT:
+                self.notes.append(f"{filename}:{line}: {label}: possible indirect read")
+            else:
+                self.lines.append(f"{filename}:{line}: W001: {label} was never read")
 
 
 class _CandidateFinder(importlib.abc.MetaPathFinder):
@@ -114,6 +140,8 @@ class Tracker:
         for key in self.pending:
             if key[0] != "__main__":
                 self._by_module.setdefault(key[0], []).append(key)
+        self._definitions = dict(self.pending)
+        self._has_local_classes = any("<locals>" in q.split(".") for _, q in self.pending)
         self._method_owners: dict[str, tuple[str, str]] = {}
         for key, info in self.pending.items():
             for mq in info.method_qualnames:
@@ -134,10 +162,11 @@ class Tracker:
         return (getattr(klass, "__module__", "") or "",
                 getattr(klass, "__qualname__", "") or "")
 
-    def _info_for(self, cls):
+    def _info_for(self, cls, *, pending_only=True):
         """(matched pending key, ClassInfo) for cls, or (None, None)."""
         key = self._key(cls)
-        info = self.pending.get(key)
+        definitions = self.pending if pending_only else self._definitions
+        info = definitions.get(key)
         if info is not None:
             return key, info
         # fall back to matching the class's source file
@@ -146,7 +175,7 @@ class Tracker:
         if path:
             fkey = self._by_file.get((os.path.abspath(path), key[1]))
             if fkey is not None:
-                info = self.pending.get(fkey)
+                info = definitions.get(fkey)
                 if info is not None:
                     return fkey, info
         return None, None
@@ -183,10 +212,14 @@ class Tracker:
         counts: dict = {}
         sites: dict = {}
         for base in reversed(getattr(cls, "__mro__", (cls,))):
-            _, bi = self._info_for(base)
+            _, bi = self._info_for(base, pending_only=False)
             if bi is not None:
                 for name, site in bi.written.items():
-                    counts[name] = 1 if name in bi.statically_read else 0
+                    counts[name] = _hot.READ if name in bi.statically_read else 0
+                    if bi.bulk_introspected:
+                        counts[name] |= _hot.INDIRECT
+                    if site.class_level and name in vars(base):
+                        counts[name] |= _CLASS_BOUND
                     sites[name] = (site.file, site.line, site.display,
                                    bi.qualname)
         return counts, sites
@@ -196,19 +229,20 @@ class Tracker:
         twin = self._twin.get(matched_key)
         if twin is not None:
             self.pending.pop(twin, None)
-        if not self.pending:
+        if not self.pending and not self._has_local_classes:
             self._disable()
 
     def _patch(self, cls, instantiated: bool):
         matched_key, _ = self._info_for(cls)
         counts, sites = self._seed(cls)
         owner = getattr(cls, "__qualname__", getattr(cls, "__name__", "?"))
-        if not _hot.install(cls, counts, sites, owner, self._root_prefix):
+        indirect: set[str] = set()
+        if not _hot.install(cls, counts, sites, owner, indirect, self._root_prefix):
             # cannot instrument this class; do not keep waiting for it
             if matched_key is not None:
                 self._pop_key(matched_key)
             return None
-        rec = _Record(cls=cls, counts=counts, sites=sites,
+        rec = _Record(cls=cls, counts=counts, sites=sites, indirect=indirect,
                       instantiated=instantiated)
         self._state[cls] = rec
         self.records.append(rec)
@@ -216,7 +250,7 @@ class Tracker:
             self._pop_key(matched_key)
         return rec
 
-    def _consider(self, cls):
+    def _consider(self, cls, constructing=False):
         try:
             state = self._state[cls]
         except KeyError:
@@ -225,10 +259,16 @@ class Tracker:
             if state is not None:
                 state.instantiated = True
             return
+        _, info = self._info_for(cls, pending_only=False)
+        if info is None and not self._mro_has_pending(cls):
+            self._state[cls] = None     # irrelevant; stop reconsidering it
+            return
+        if not constructing and self._resolve(self._key(cls)) is not cls:
+            # still being decorated (or function-local): leave undecided so
+            # a later CALL event or patch_module() can instrument it
+            return
         self._state[cls] = None
-        _, info = self._info_for(cls)
-        if info is not None or self._mro_has_pending(cls):
-            self._patch(cls, instantiated=True)
+        self._patch(cls, instantiated=True)
 
     def patch_module(self, module_name: str, module):
         """Called after a candidate-bearing module finishes importing."""
@@ -243,14 +283,14 @@ class Tracker:
                 self._state[cls] = None
                 continue
             self._patch(cls, instantiated=False)
-        if not self.pending:
+        if not self.pending and not self._has_local_classes:
             self._disable()
 
     # ---- monitoring ------------------------------------------------------
 
     def _on_call(self, code, offset, callable_, arg0):
         if isinstance(callable_, type):
-            self._consider(callable_)               # C(...)
+            self._consider(callable_, constructing=True)  # class decoration has finished
             recv = None
         else:
             recv = getattr(callable_, "__self__", None)
@@ -342,41 +382,34 @@ class Tracker:
         # ANY patched class (e.g. a base-class attribute read through a
         # subclass instance).  Sites converge because the runtime write site
         # inside A.__init__ matches the AST definition site regardless of the
-        # actual instance class.  Aggregate max counts per (file, line, name).
-        totals: dict[tuple, int] = {}
-        best_site: dict[tuple, tuple] = {}
-        skipped = []
+        # actual instance class.  Combine access flags per (file, line, name).
+        report = Report()
         for rec in self.records:
-            cname = getattr(rec.cls, "__qualname__", repr(rec.cls))
-            if not rec.instantiated:
-                skipped.append(cname)
-                continue
-            for name, count in rec.counts.items():
-                site = rec.sites.get(name, ("?", 0, name, cname))
-                # normalize mangled runtime names ("_Cls__x") to the source
-                # form ("__x") so AST and dynamic sites merge
-                key = (site[0], site[1], _norm_display(site[2]))
-                totals[key] = max(totals.get(key, 0), count)
-                # prefer the unmangled display name when merging sites
-                if (key not in best_site
-                        or len(site[2]) < len(best_site[key][2])):
-                    best_site[key] = site
-        lines = []
-        for key, total in totals.items():
-            if total == 0:
-                f, l, display, owner = best_site[key]
-                lines.append(f"{f}:{l}: W001: in class {owner} "
-                             f"attribute '{display}' was never read")
-        unexercised = sorted({f"{m}.{q}" for m, q in self.pending})
-        self._result = Report(lines=sorted(lines),
-                              uninstantiated=skipped,
-                              unexercised=unexercised)
+            cname = f"{rec.cls.__module__}.{rec.cls.__qualname__}"
+            active = rec.instantiated or any(
+                flags & _hot.WRITTEN for flags in rec.counts.values())
+            if active:
+                report.exercised.append(cname)
+            else:
+                report.uninstantiated.append(cname)
+            for name, flags in rec.counts.items():
+                if rec.indirect:
+                    flags |= _hot.INDIRECT
+                if active and flags & _CLASS_BOUND:
+                    flags |= _hot.WRITTEN
+                report.observe(rec.sites[name], flags)
+        report.unexercised = sorted({f"{m}.{q}" for m, q in self.pending})
+        report.render()
+        self._result = report
         return self._result
 
     def report(self):
         result = self.finish()
         for line in result.lines:
             print(line, flush=True)
+        if self.verbose:
+            for note in result.notes:
+                print(note, file=sys.stderr)
         if result.uninstantiated and self.verbose:
             print(f"note: {len(result.uninstantiated)} instrumented "
                   f"class(es) were never instantiated: "

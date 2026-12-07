@@ -17,10 +17,15 @@ def _unwrap(fn):
     return fn
 
 
-def install(cls, counts, sites, owner, root=""):
+READ = 1
+WRITTEN = 2
+INDIRECT = 4
+
+
+def install(cls, counts, sites, owner, indirect, root=""):
     """Patch cls.__getattribute__ / cls.__setattr__ to track attribute use.
 
-    counts: dict attr_name -> read count (pre-seeded by the caller)
+    counts: dict attr_name -> access flags (pre-seeded by the caller)
     sites:  dict attr_name -> (file, line, display_name, owner_qualname)
     owner:  qualname used for attributes first seen written on cls
     root:   path prefix; dynamically-discovered write sites outside it are
@@ -34,13 +39,17 @@ def install(cls, counts, sites, owner, root=""):
         return False
 
     def __getattribute__(self, name, _counts=counts, _orig=orig_get):
+        value = _orig(self, name)
         if name in _counts:
-            _counts[name] += 1
-        return _orig(self, name)
+            _counts[name] |= READ
+        if name in ("__dict__", "__reduce__", "__reduce_ex__", "__getstate__"):
+            indirect.add(name)
+        return value
 
     def __setattr__(self, name, value,
                     _counts=counts, _sites=sites, _orig=orig_set,
                     _owner=owner, _me=__file__, _root=root):
+        result = _orig(self, name, value)
         if name not in _counts:
             # compiled versions of this module leave no Python frame, so
             # walk to the first frame outside this file
@@ -51,7 +60,9 @@ def install(cls, counts, sites, owner, root=""):
             if not _root or fname.startswith(_root):
                 _counts[name] = 0
                 _sites[name] = (fname, frame.f_lineno, name, _owner)
-        return _orig(self, name, value)
+        if name in _counts:
+            _counts[name] |= WRITTEN
+        return result
 
     __getattribute__.__ua_orig__ = orig_get
     __setattr__.__ua_orig__ = orig_set
