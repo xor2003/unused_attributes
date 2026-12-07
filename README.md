@@ -60,6 +60,11 @@ Options:
   rootdir)
 * `--unused-attrs-fail` — fail the test session when never-read attributes
   are found
+* `--unused-attrs-ignore GLOB` — exclude matching attribute names or
+  `Class.attribute` names from warnings, verbose notes, JSON evidence and the
+  failure threshold. Repeat for multiple patterns. Quote shell globs, e.g.
+  `pytest --unused-attrs --unused-attrs-ignore "_framework_*" --unused-attrs-ignore "Model.metadata"`.
+  The script runner accepts the same option before the script path.
 * `--unused-attrs-report-dir DIR` — write worker and controller JSON reports
 * `-v` — include unobserved assignments, possible indirect reads and unexercised classes
 
@@ -74,20 +79,34 @@ reported 56 never-read attributes.
 ## Requirements & performance
 
 * Python >= 3.12 (uses `sys.monitoring`; no `sys.settrace`)
-* Optional: build with Cython to compile the per-access wrappers
-  (`pip install .[cython]` or just have `cython` available at build time);
-  pure-Python fallback works without it.
+* A normal `pip install .` builds a pure-Python wheel. To opt into the
+  compiled wrappers, install the build dependencies in the target environment
+  and disable build isolation:
 
-Runtime overhead is small: only candidate classes are instrumented, the
-call monitor can self-disable for module-level candidates, and the
-hot path is a single dict probe per attribute access (~15% on an
-attribute-heavy microbenchmark).
+      python -m pip install setuptools wheel Cython
+      python -m pip install --no-build-isolation .
+      python -c "from unused_attributes import _hot; print(_hot.__file__)"
+
+  Check the loaded path from outside the checkout. A native extension ends
+  in `.so` or `.pyd`.
+
+One project reported 8.4% overhead with Python wrappers and 7.2% with
+Cython, a 1.1% reduction in total instrumented time. On CPython 3.12.3,
+a CLI workload of 500,000 `obj.value += 1` operations took 0.062 s
+untracked, 0.559 s with Python wrappers and 0.433 s with Cython
+(medians of seven runs per configuration, including startup).
+The benefit depends on how much time the workload spends accessing
+instrumented attributes.
 
 ## Development
 
     pip install -e .[dev]        # pytest, ruff, mypy, lizard
 
-Lint (all of these run in GitHub CI):
+CI also checks workflow expressions with actionlint, validates pyproject metadata,
+builds a wheel from the source distribution, and checks the wheel contents
+and rendering of the package description before testing an installed wheel.
+
+Run the source checks locally:
 
     ruff check .                 # style + correctness
     mypy                         # type checking (config in pyproject.toml)

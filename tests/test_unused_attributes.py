@@ -1,4 +1,4 @@
-import importlib.metadata
+import json
 import os
 import subprocess
 import sys
@@ -192,10 +192,9 @@ def test_local_class(tmp_path):
 def run_pytest(script_dir, *extra):
     env = dict(os.environ)
     env["PYTHONPATH"] = PKG + os.pathsep + env.get("PYTHONPATH", "")
-    installed = importlib.metadata.entry_points(group="pytest11", name="unused_attributes")
-    plugin = [] if installed else ["-p", "unused_attributes.pytest_plugin"]
     return subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "--rootdir", str(script_dir), *plugin,
+        [sys.executable, "-m", "pytest", "-q", "--rootdir", str(script_dir),
+         "-p", "unused_attributes.pytest_plugin",
          "-p", "no:cacheprovider", *extra],
         cwd=script_dir, env=env, capture_output=True, text=True,
         check=False)
@@ -353,6 +352,55 @@ def test_local_factory_repeated_and_failed_access(tmp_path):
         assert make().live == 1
         """)
     proc = run_tool(tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    findings = warnings_of(proc)
+    assert len(findings) == 1 and "'dead'" in findings[0]
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_ignore_framework_fields(tmp_path, parallel):
+    if parallel:
+        pytest.importorskip("xdist")
+    write(tmp_path, "app.py", """\
+        class Model:
+            def __init__(self):
+                self._framework_state = 1
+                self.metadata = 2
+        class Other:
+            def __init__(self):
+                self.metadata = 3
+        """)
+    write(tmp_path, "test_app.py", """\
+        from app import Model, Other
+        def test_models():
+            Model()
+            Other()
+        """)
+    args = ["--unused-attrs", "--unused-attrs-fail", "--unused-attrs-ignore",
+            "_framework_*", "--unused-attrs-ignore", "Model.metadata"]
+    if parallel:
+        args.extend(["-n", "2"])
+    proc = run_pytest(tmp_path, *args)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    findings = warnings_of(proc)
+    assert len(findings) == 1 and "class Other attribute 'metadata'" in findings[0]
+    reports = tmp_path / "reports"
+    proc = run_pytest(tmp_path, *args, "--unused-attrs-ignore", "Other.metadata",
+                      "--unused-attrs-report-dir", str(reports))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    summary = json.loads((reports / "controller.json").read_text())
+    assert summary["lines"] == summary["notes"] == summary["evidence"] == []
+
+
+def test_script_ignore(tmp_path):
+    script = write(tmp_path, "prog.py", """\
+        class Model:
+            def __init__(self):
+                self.framework = 1
+                self.dead = 2
+        Model()
+        """)
+    proc = run_tool(tmp_path, "--unused-attrs-ignore", "Model.framework", str(script))
     assert proc.returncode == 0, proc.stderr
     findings = warnings_of(proc)
     assert len(findings) == 1 and "'dead'" in findings[0]

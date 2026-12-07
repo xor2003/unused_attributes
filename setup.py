@@ -5,7 +5,21 @@ pure-Python.  When Cython is available at build time, unused_attributes/_hot.py
 is compiled to an extension module (same file name -> automatically picked
 over the .py at import time), speeding up the per-attribute-access wrappers.
 """
+from pathlib import Path
+
 from setuptools import setup
+from setuptools.command.egg_info import egg_info
+
+
+class BuildEggInfo(egg_info):
+    def finalize_options(self):
+        # Keep build metadata off the source checkout's import path. Respect
+        # the output directory supplied by PEP 517 metadata and sdist builds.
+        if self.egg_base is None:
+            self.egg_base = "build"
+            Path(self.egg_base).mkdir(exist_ok=True)
+        super().finalize_options()
+
 
 ext_modules = []
 try:
@@ -18,4 +32,4 @@ else:
         compiler_directives={"language_level": "3"},
     )
 
-setup(ext_modules=ext_modules)
+setup(ext_modules=ext_modules, cmdclass={"egg_info": BuildEggInfo})

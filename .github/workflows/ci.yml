@@ -5,6 +5,9 @@ on:
     branches: [main, master]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   lint:
     runs-on: ubuntu-latest
@@ -14,6 +17,10 @@ jobs:
         with:
           python-version: "3.12"
       - uses: actions/setup-node@v4
+      - name: Check workflow syntax and expressions
+        run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+          "$(go env GOPATH)/bin/actionlint"
       - name: Install linters
         run: pip install "ruff==0.16.10" "mypy==2.4.0" "lizard==1.24.1" "pytest>=8"
       - name: ruff
@@ -29,7 +36,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.12", "3.13"]
+        python-version: ["3.12", "3.13", "3.14"]
         cython: [false, true]
     steps:
       - uses: actions/checkout@v4
@@ -37,11 +44,46 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install package
-        run: pip install -e . pytest pytest-xdist
+        run: |
+          pip install . pytest pytest-xdist
+          test ! -e unused_attributes.egg-info
+          pytest --collect-only -q -p unused_attributes.pytest_plugin
       - name: Build Cython extension
         if: matrix.cython
         run: |
-          pip install "Cython>=3.0"
+          pip install "Cython>=3.0" setuptools wheel
           python setup.py build_ext --inplace
+          python -c 'from unused_attributes import _hot; assert not _hot.__file__.endswith(".py")'
       - name: Run tests
-        run: pytest -q
+        run: python -m pytest -q
+
+  distribution:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate metadata and wheel contents
+        run: |
+          python -m pip install build==1.6.1 twine==7.0.0 check-wheel-contents==0.6.3 validate-pyproject==0.27
+          validate-pyproject pyproject.toml
+          python -m build
+          twine check --strict dist/*
+          check-wheel-contents dist/*.whl
+      - name: Exercise the installed wheel outside the checkout
+        run: |
+          python -m pip install dist/*.whl pytest
+          mkdir "$RUNNER_TEMP/wheel-test"
+          cd "$RUNNER_TEMP/wheel-test"
+          cat > test_installed.py <<'PY'
+          class Model:
+              def __init__(self):
+                  self.metadata = 1
+
+          def test_model():
+              Model()
+          PY
+          pytest -q --unused-attrs test_installed.py > result.txt
+          grep -F "class Model attribute 'metadata' was never read" result.txt
+          pytest -q --unused-attrs --unused-attrs-fail --unused-attrs-ignore Model.metadata test_installed.py

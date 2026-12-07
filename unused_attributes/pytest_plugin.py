@@ -16,13 +16,19 @@ from ._runtime import Tracker
 from ._static import analyze
 
 
-def pytest_addoption(parser):
+def pytest_addoption(parser, pluginmanager):
+    # Explicit -p imports the module before pytest scans installed entry points.
+    # Keep the historical entry point (including -p no:unused_attributes).
+    if pluginmanager.hasplugin(__name__):
+        pluginmanager.set_blocked("unused_attributes")
     group = parser.getgroup("unused_attributes")
     group.addoption("--unused-attrs", action="store_true",
                     help="report class attributes that are written but never "
                          "read during the test run")
     group.addoption("--unused-attrs-root", metavar="DIR", default=None,
                     help="source tree to analyze (default: pytest rootdir)")
+    group.addoption("--unused-attrs-ignore", action="append", default=[], metavar="GLOB",
+                    help="ignore matching attribute names or Class.attribute paths (repeatable)")
     group.addoption("--unused-attrs-fail", action="store_true",
                     help="fail the test session if never-read attributes "
                          "are found")
@@ -37,7 +43,8 @@ def pytest_configure(config):
         return
     root = config.getoption("--unused-attrs-root") or str(config.rootdir)
     verbose = config.getoption("verbose", 0) > 0
-    tracker = Tracker(analyze(root), verbose=verbose)
+    tracker = Tracker(analyze(root), verbose=verbose,
+                      ignore=tuple(config.getoption("--unused-attrs-ignore")))
     tracker.start(register_exit=False)
     config._unused_attrs_tracker = tracker
     config._unused_attrs_workers = []

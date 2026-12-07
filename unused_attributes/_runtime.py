@@ -16,6 +16,7 @@ import os
 import sys
 import weakref
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 
 from . import _hot
 from ._static import Analysis, ClassInfo
@@ -51,11 +52,15 @@ class Report:
     exercised: list[str] = field(default_factory=list)
     evidence: dict[tuple[str, int, str], tuple[str, int]] = field(default_factory=dict)
 
+    ignore: tuple[str, ...] = ()
     notes: list[str] = field(default_factory=list)
 
     def observe(self, site, flags):
         filename, line, name, owner = site
         key = (filename, line, _norm_display(name))
+        if any(fnmatchcase(key[2], pattern) or fnmatchcase(f"{owner}.{key[2]}", pattern)
+               for pattern in self.ignore):
+            return
         previous_owner, previous_flags = self.evidence.get(key, (owner, 0))
         self.evidence[key] = (previous_owner, previous_flags | flags)
 
@@ -113,7 +118,8 @@ class _CandidateFinder(importlib.abc.MetaPathFinder):
 
 class Tracker:
     def __init__(self, analysis: Analysis, script_module: str = "__main__",
-                 verbose: bool = False):
+                 verbose: bool = False, ignore: tuple[str, ...] = ()):
+        self.ignore = ignore
         self.verbose = verbose
         self._script_module = script_module
         # only dynamically-discovered write sites under the analyzed root are
@@ -383,7 +389,7 @@ class Tracker:
         # subclass instance).  Sites converge because the runtime write site
         # inside A.__init__ matches the AST definition site regardless of the
         # actual instance class.  Combine access flags per (file, line, name).
-        report = Report()
+        report = Report(ignore=self.ignore)
         for rec in self.records:
             cname = f"{rec.cls.__module__}.{rec.cls.__qualname__}"
             active = rec.instantiated or any(

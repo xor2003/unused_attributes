@@ -31,6 +31,8 @@ def main(argv=None):
                         help="arguments passed to the script")
     parser.add_argument("--root", default=None,
                         help="source tree to analyze (default: script dir)")
+    parser.add_argument("--unused-attrs-ignore", action="append", default=[], metavar="GLOB",
+                        help="ignore matching attribute names or Class.attribute paths (repeatable)")
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args(argv)
 
@@ -43,7 +45,7 @@ def main(argv=None):
     analysis = analyze(root)
     script_module = _module_name(script, root)
     tracker = Tracker(analysis, script_module=script_module,
-                      verbose=args.verbose)
+                      verbose=args.verbose, ignore=tuple(args.unused_attrs_ignore))
     tracker.start()
 
     sys.path.insert(0, script_dir)
