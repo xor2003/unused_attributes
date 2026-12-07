@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import runpy
 import sys
 
@@ -32,9 +33,7 @@ def main(argv=None):
     parser.add_argument("--root", default=None,
                         help="source tree to analyze (default: script dir)")
     parser.add_argument("--unused-attrs-exclude-module", action="append", default=[],
-                        metavar="MODULE", help="exclude a root-relative module or package")
-    parser.add_argument("--unused-attrs-ignore", action="append", default=[], metavar="GLOB",
-                        help="ignore matching attribute names or Class.attribute paths (repeatable)")
+                        metavar="REGEX", help="exclude matching root-relative module names")
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args(argv)
 
@@ -44,10 +43,13 @@ def main(argv=None):
     script_dir = os.path.dirname(script)
     root = os.path.abspath(args.root) if args.root else script_dir
 
-    analysis = analyze(root, exclude_modules=tuple(args.unused_attrs_exclude_module))
+    try:
+        analysis = analyze(root, exclude_modules=tuple(args.unused_attrs_exclude_module))
+    except re.error as exc:
+        parser.error(f"invalid module exclusion regex: {exc}")
     script_module = _module_name(script, root)
     tracker = Tracker(analysis, script_module=script_module,
-                      verbose=args.verbose, ignore=tuple(args.unused_attrs_ignore))
+                      verbose=args.verbose)
     tracker.start()
 
     sys.path.insert(0, script_dir)

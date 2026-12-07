@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 
 import pytest
 
@@ -28,9 +29,7 @@ def pytest_addoption(parser, pluginmanager):
     group.addoption("--unused-attrs-root", metavar="DIR", default=None,
                     help="source tree to analyze (default: pytest rootdir)")
     group.addoption("--unused-attrs-exclude-module", action="append", default=[],
-                    metavar="MODULE", help="exclude a root-relative module or package (repeatable)")
-    group.addoption("--unused-attrs-ignore", action="append", default=[], metavar="GLOB",
-                    help="ignore matching attribute names or Class.attribute paths (repeatable)")
+                    metavar="REGEX", help="exclude matching root-relative module names (repeatable)")
     group.addoption("--unused-attrs-fail", action="store_true",
                     help="fail the test session if never-read attributes "
                          "are found")
@@ -52,8 +51,11 @@ def pytest_configure(config):
             cache_dir = prepare_cache(config.cache.mkdir("unused_attributes"))
         except OSError:
             pass  # Continue with an uncached scan.
-    tracker = Tracker(analyze(root, exclude_modules=excluded, cache_dir=cache_dir), verbose=verbose,
-                      ignore=tuple(config.getoption("--unused-attrs-ignore")))
+    try:
+        analysis = analyze(root, exclude_modules=excluded, cache_dir=cache_dir)
+    except re.error as exc:
+        raise pytest.UsageError(f"invalid module exclusion regex: {exc}") from exc
+    tracker = Tracker(analysis, verbose=verbose)
     tracker.start(register_exit=False)
     config._unused_attrs_tracker = tracker
     config._unused_attrs_workers = []

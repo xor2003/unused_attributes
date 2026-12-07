@@ -86,4 +86,5 @@ jobs:
           PY
           pytest -q --unused-attrs test_installed.py > result.txt
           grep -F "class Model attribute 'metadata' was never read" result.txt
-          pytest -q --unused-attrs --unused-attrs-fail --unused-attrs-ignore Model.metadata test_installed.py
+          sed -i "s/self.metadata = 1$/self.metadata = 1  # noqa: W001/" test_installed.py
+          pytest -q --unused-attrs --unused-attrs-fail test_installed.py

@@ -16,7 +16,6 @@ import os
 import sys
 import weakref
 from dataclasses import dataclass, field
-from fnmatch import fnmatchcase
 
 from . import _hot
 from ._static import Analysis, ClassInfo
@@ -53,15 +52,11 @@ class Report:
     exercised: list[str] = field(default_factory=list)
     evidence: dict[tuple[str, int, str], tuple[str, int]] = field(default_factory=dict)
 
-    ignore: tuple[str, ...] = ()
     notes: list[str] = field(default_factory=list)
 
     def observe(self, site, flags):
         filename, line, name, owner = site
         key = (filename, line, _norm_display(name))
-        if self.ignore and any(fnmatchcase(key[2], pattern) or fnmatchcase(f"{owner}.{key[2]}", pattern)
-               for pattern in self.ignore):
-            return
         previous_owner, previous_flags = self.evidence.get(key, (owner, 0))
         self.evidence[key] = (previous_owner, previous_flags | flags)
 
@@ -119,9 +114,9 @@ class _CandidateFinder(importlib.abc.MetaPathFinder):
 
 class Tracker:
     def __init__(self, analysis: Analysis, script_module: str = "__main__",
-                 verbose: bool = False, ignore: tuple[str, ...] = ()):
+                 verbose: bool = False):
         self._excluded_files = analysis.excluded_files
-        self.ignore = ignore
+        self._suppressed_sites = analysis.suppressed_sites
         self.verbose = verbose
         self._script_module = script_module
         # only dynamically-discovered write sites under the analyzed root are
@@ -397,7 +392,7 @@ class Tracker:
         # subclass instance).  Sites converge because the runtime write site
         # inside A.__init__ matches the AST definition site regardless of the
         # actual instance class.  Combine access flags per (file, line, name).
-        report = Report(ignore=self.ignore)
+        report = Report()
         for rec in self.records:
             cname = f"{rec.cls.__module__}.{rec.cls.__qualname__}"
             active = rec.instantiated or bool(rec.writes)
@@ -414,7 +409,7 @@ class Tracker:
                 if name in rec.writes or (active and flags & _CLASS_BOUND):
                     flags |= _hot.WRITTEN
                 site = rec.sites[name]
-                if site[0] not in self._excluded_files:
+                if site[0] not in self._excluded_files and site[:2] not in self._suppressed_sites:
                     report.observe(site, flags)
         report.unexercised = sorted({f"{m}.{q}" for m, q in self.pending})
         report.render()

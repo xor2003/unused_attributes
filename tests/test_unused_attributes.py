@@ -363,11 +363,11 @@ def test_ignore_framework_fields(tmp_path, parallel):
     write(tmp_path, "app.py", """\
         class Model:
             def __init__(self):
-                self._framework_state = 1
-                self.metadata = 2
+                self._framework_state = 1  # noqa
+                self.metadata = 2  # noqa: W001, F841
         class Other:
             def __init__(self):
-                self.metadata = 3
+                self.metadata = 3  # noqa: F841
         """)
     write(tmp_path, "test_app.py", """\
         from app import Model, Other
@@ -375,8 +375,7 @@ def test_ignore_framework_fields(tmp_path, parallel):
             Model()
             Other()
         """)
-    args = ["--unused-attrs", "--unused-attrs-fail", "--unused-attrs-ignore",
-            "_framework_*", "--unused-attrs-ignore", "Model.metadata"]
+    args = ["--unused-attrs", "--unused-attrs-fail"]
     if parallel:
         args.extend(["-n", "2"])
     proc = run_pytest(tmp_path, *args)
@@ -384,7 +383,9 @@ def test_ignore_framework_fields(tmp_path, parallel):
     findings = warnings_of(proc)
     assert len(findings) == 1 and "class Other attribute 'metadata'" in findings[0]
     reports = tmp_path / "reports"
-    proc = run_pytest(tmp_path, *args, "--unused-attrs-ignore", "Other.metadata",
+    app = tmp_path / "app.py"
+    app.write_text(app.read_text().replace("3  # noqa: F841", "3  # noqa: W001"))
+    proc = run_pytest(tmp_path, *args,
                       "--unused-attrs-report-dir", str(reports))
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
@@ -396,11 +397,11 @@ def test_script_ignore(tmp_path):
     script = write(tmp_path, "prog.py", """\
         class Model:
             def __init__(self):
-                self.framework = 1
-                self.dead = 2
+                self.framework = 1  # noqa: W001
+                self.dead = "# noqa: W001"
         Model()
         """)
-    proc = run_tool(tmp_path, "--unused-attrs-ignore", "Model.framework", str(script))
+    proc = run_tool(tmp_path, str(script))
     assert proc.returncode == 0, proc.stderr
     findings = warnings_of(proc)
     assert len(findings) == 1 and "'dead'" in findings[0]
@@ -436,7 +437,7 @@ def test_exclude_module_keeps_external_reads(tmp_path):
         Neighbor()
         assert consume(Item()) == 3
         """)
-    proc = run_tool(tmp_path, "--unused-attrs-exclude-module", "generated", "prog.py")
+    proc = run_tool(tmp_path, "--unused-attrs-exclude-module", r"^generated(?:\.|$)", "prog.py")
     assert proc.returncode == 0, proc.stderr
     lines = warnings_of(proc)
     assert len(lines) == 2
@@ -464,3 +465,21 @@ def test_static_cache_uses_content_and_recovers_from_corruption(tmp_path, monkey
     assert refreshed == _static.analyze(root)
     next(cache.iterdir()).write_bytes(b"{")
     assert _static.analyze(root, cache_dir=cache) == refreshed
+
+def test_pytest_module_regex(tmp_path):
+    write(tmp_path, "test_example.py", """\
+        class TestState:
+            __test__ = False
+            def __init__(self):
+                self.dead = 1
+
+        def test_state():
+            TestState()
+        """)
+    proc = run_pytest(tmp_path, "--unused-attrs", "--unused-attrs-exclude-module",
+                      r"(^|\.)(tests(\.|$)|test_)")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert not warnings_of(proc)
+    proc = run_pytest(tmp_path, "--unused-attrs", "--unused-attrs-exclude-module", "[")
+    assert proc.returncode == pytest.ExitCode.USAGE_ERROR
+    assert "invalid module exclusion regex" in proc.stderr

@@ -13,9 +13,12 @@ import ast
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
+import tokenize
 from dataclasses import dataclass, field
+from io import BytesIO
 from pathlib import Path
 
 _SKIP_DIRS = {
@@ -67,6 +70,7 @@ class Analysis:
     root: str = ""
     classes: dict[str, dict[str, ClassInfo]] = field(default_factory=dict)
     global_attr_reads: set[str] = field(default_factory=set)
+    suppressed_sites: set[tuple[str, int]] = field(default_factory=set)
     excluded_files: set[str] = field(default_factory=set)
 
     def candidates(self) -> dict[tuple[str, str], ClassInfo]:
@@ -355,7 +359,7 @@ def _restore(rows, module, path):
     return classes
 
 
-def _save(cache_file, digest, classes, reads):
+def _save(cache_file, digest, classes, reads, suppressed):
     rows = []
     for info in classes.values():
         writes = [[key, site.line, site.display, site.class_level]
@@ -368,10 +372,21 @@ def _save(cache_file, digest, classes, reads):
     temp_path = Path(name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump([digest, rows, sorted(reads)], stream)
+            json.dump([digest, rows, sorted(reads), sorted(suppressed)], stream)
         temp_path.replace(cache_file)
     finally:
         temp_path.unlink(missing_ok=True)
+
+
+def _suppresses_warning(comment: str) -> bool:
+    match = re.match(r"#\s*noqa\b(.*)", comment, re.IGNORECASE)
+    if match is None:
+        return False
+    suffix = match[1].lstrip()
+    if not suffix.startswith(":"):
+        return True
+    codes = suffix[1:].split("#", 1)[0]
+    return "W001" in re.split(r"[,\s]+", codes.upper())
 
 
 def _file_facts(path, module, cache_dir, reads_only=False):
@@ -381,13 +396,14 @@ def _file_facts(path, module, cache_dir, reads_only=False):
         cache_file = cache_dir / key
         digest = hashlib.sha256(source).hexdigest()
         try:
-            saved_digest, rows, reads = json.loads(cache_file.read_bytes())
+            saved_digest, rows, reads, suppressed = json.loads(cache_file.read_bytes())
             if saved_digest == digest:
-                return _restore(rows, module, path), set(reads)
+                return _restore(rows, module, path), set(reads), set(suppressed)
         except (OSError, ValueError, TypeError, KeyError):
             pass
 
     tree = ast.parse(source.decode("utf-8"), filename=path)
+    suppressed = set()
     if reads_only:
         classes = {}
         reads = {node.attr for node in ast.walk(tree)
@@ -396,12 +412,18 @@ def _file_facts(path, module, cache_dir, reads_only=False):
         visitor = _Visitor(module, path)
         visitor.visit(tree)
         classes, reads = visitor.classes, visitor.global_reads
+        if b"noqa" in source.lower():
+            suppressed = {
+                token.start[0] for token in tokenize.tokenize(BytesIO(source).readline)
+                if token.type == tokenize.COMMENT
+                and _suppresses_warning(token.string)
+            }
     if cache_dir is not None:
         try:
-            _save(cache_file, digest, classes, reads)
+            _save(cache_file, digest, classes, reads, suppressed)
         except OSError:
             pass  # An unwritable cache must not change the analysis.
-    return classes, reads
+    return classes, reads, suppressed
 
 
 def prepare_cache(directory: Path) -> Path:
@@ -413,7 +435,8 @@ def prepare_cache(directory: Path) -> Path:
 
 
 def analyze_file(path: str, module: str, analysis: Analysis, cache_dir=None):
-    classes, reads = _file_facts(path, module, cache_dir)
+    classes, reads, suppressed = _file_facts(path, module, cache_dir)
+    analysis.suppressed_sites.update((path, line) for line in suppressed)
     analysis.classes.setdefault(module, {}).update(classes)
     analysis.global_attr_reads.update(reads)
 
@@ -425,11 +448,12 @@ def analyze(root: str, skip: frozenset[str] = frozenset(), *,
     # never instrument the tool's own modules
     own_pkg = os.path.dirname(os.path.abspath(__file__)) + os.sep
     analysis = Analysis(root=root)
+    patterns = tuple(re.compile(pattern) for pattern in exclude_modules)
     for path in iter_python_files(root):
         if path in skip or path.startswith(own_pkg):
             continue
         module = _module_name(path, root)
-        if any(module == prefix or module.startswith(prefix + ".") for prefix in exclude_modules):
+        if any(pattern.search(module) for pattern in patterns):
             analysis.excluded_files.add(path)
             continue
         try:
@@ -441,7 +465,7 @@ def analyze(root: str, skip: frozenset[str] = frozenset(), *,
            for info in classes.values() for site in info.written.values()):
         for path in analysis.excluded_files:
             try:
-                _, reads = _file_facts(path, "", cache_dir, reads_only=True)
+                _, reads, _ = _file_facts(path, "", cache_dir, reads_only=True)
                 analysis.global_attr_reads.update(reads)
             except (SyntaxError, OSError, UnicodeDecodeError):
                 continue
