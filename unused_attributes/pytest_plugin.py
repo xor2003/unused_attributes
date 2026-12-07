@@ -117,8 +117,8 @@ def pytest_sessionfinish(session, exitstatus):
             os.makedirs(outdir, exist_ok=True)
             with open(os.path.join(outdir, f"{wid}.json"), "w") as fh:
                 json.dump(payload, fh)
-    if (not is_worker and not exitstatus and complete
-            and result.lines and config.getoption("--unused-attrs-fail")):
+    if (not is_worker and not exitstatus and (not complete or result.lines)
+            and config.getoption("--unused-attrs-fail")):
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 

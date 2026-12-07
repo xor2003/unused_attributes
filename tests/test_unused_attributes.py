@@ -575,3 +575,21 @@ def test_xdist_crash_preserves_partial_evidence(tmp_path):
     report = json.loads((reports / "controller.json").read_text())
     assert report["complete"] is False
     assert any(row[2] == "dead" for row in report["evidence"])
+
+
+def test_xdist_collection_crash_fails_incomplete_check(tmp_path):
+    pytest.importorskip("xdist")
+    write(tmp_path, "test_app.py", """\
+        import os
+
+        if os.getenv("PYTEST_XDIST_WORKER") == "gw0":
+            os._exit(7)
+
+        def test_ok():
+            pass
+        """)
+    proc = run_pytest(tmp_path, "-n", "2", "--max-worker-restart=0",
+                      "--unused-attrs", "--unused-attrs-fail")
+    assert proc.returncode != 0, proc.stdout + proc.stderr
+    assert "Incomplete results: missing worker evidence" in proc.stdout
+    assert "INTERNALERROR" not in proc.stdout + proc.stderr
