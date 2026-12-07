@@ -386,7 +386,7 @@ def _suppresses_warning(comment: str) -> bool:
     if not suffix.startswith(":"):
         return True
     codes = suffix[1:].split("#", 1)[0]
-    return "W001" in re.split(r"[,\s]+", codes.upper())
+    return not {"V101", "DC05", "W001"}.isdisjoint(re.split(r"[,\s]+", codes.upper()))
 
 
 def _file_facts(path, module, cache_dir, reads_only=False):

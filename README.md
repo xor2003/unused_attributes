@@ -30,9 +30,9 @@ it against your test suite entry point or your app's main script.
 Example:
 
     $ unused_attributes test.py
-    /path/test.py:3: W001: in class C attribute 'd' was never read
-    /path/test.py:7: W001: in class C attribute 'b' was never read
-    /path/test.py:13: W001: in class C attribute 'e' was never read
+    /path/test.py:3: V101: in class C attribute 'd' was never read
+    /path/test.py:7: V101: in class C attribute 'b' was never read
+    /path/test.py:13: V101: in class C attribute 'e' was never read
 
 Options:
 
@@ -92,8 +92,10 @@ reported 56 never-read attributes.
   Check the loaded path from outside the checkout. A native extension ends
   in `.so` or `.pyd`.
 
-Add `# noqa: W001` on the assignment line reported by the checker to
-suppress a framework-managed field. A plain `# noqa` also suppresses it.
+Add `# noqa: V101` on the assignment line reported by the checker to
+suppress a framework-managed field. `V101` is Vulture’s unused-attribute
+code. Deadcode’s `# noqa: DC05`, the former `# noqa: W001`, and plain
+`# noqa` also suppress it.
 Use module regexes to reduce discovery and instrumentation for whole packages.
 
 Pytest caches per-file static analysis in its cache directory. File contents,
@@ -129,7 +131,7 @@ Run the source checks locally:
 * **Coverage matters.** "Never read during this run" ≠ "never read".
   Attributes in unexercised code paths may be falsely reported; classes
   that are never instantiated are listed as notes instead.
-* W001 requires a successful instance write or an observed class binding on
+* V101 requires a successful instance write or an observed class binding on
   an exercised class. Reading an instance dictionary or requesting a pickle
   state hook marks unread fields on that class as possible indirect reads.
 * Reads that bypass `__getattribute__` are invisible: `obj.__dict__["x"]`,

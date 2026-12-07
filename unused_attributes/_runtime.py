@@ -46,7 +46,7 @@ class _Record:
 @dataclass
 class Report:
     """Aggregated findings; produced once by Tracker.finish()."""
-    lines: list[str] = field(default_factory=list)        # "file:line: W001: ..." strings, sorted
+    lines: list[str] = field(default_factory=list)        # "file:line: V101: ..." strings, sorted
     uninstantiated: list[str] = field(default_factory=list)  # instrumented classes with no usage
     unexercised: list[str] = field(default_factory=list)  # pending classes never seen at all
     exercised: list[str] = field(default_factory=list)
@@ -72,7 +72,7 @@ class Report:
             elif flags & _hot.INDIRECT:
                 self.notes.append(f"{filename}:{line}: {label}: possible indirect read")
             else:
-                self.lines.append(f"{filename}:{line}: W001: {label} was never read")
+                self.lines.append(f"{filename}:{line}: V101: {label} was never read")
 
 
 class _CandidateFinder(importlib.abc.MetaPathFinder):

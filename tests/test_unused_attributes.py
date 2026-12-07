@@ -26,7 +26,7 @@ def write(tmp_path, name, source):
 
 
 def warnings_of(proc):
-    return [l for l in proc.stdout.splitlines() if "W001" in l]
+    return [l for l in proc.stdout.splitlines() if "V101" in l]
 
 
 def test_basic(tmp_path):
@@ -364,7 +364,7 @@ def test_ignore_framework_fields(tmp_path, parallel):
         class Model:
             def __init__(self):
                 self._framework_state = 1  # noqa
-                self.metadata = 2  # noqa: W001, F841
+                self.metadata = 2  # noqa: V101, F841
         class Other:
             def __init__(self):
                 self.metadata = 3  # noqa: F841
@@ -384,7 +384,7 @@ def test_ignore_framework_fields(tmp_path, parallel):
     assert len(findings) == 1 and "class Other attribute 'metadata'" in findings[0]
     reports = tmp_path / "reports"
     app = tmp_path / "app.py"
-    app.write_text(app.read_text().replace("3  # noqa: F841", "3  # noqa: W001"))
+    app.write_text(app.read_text().replace("3  # noqa: F841", "3  # noqa: V101"))
     proc = run_pytest(tmp_path, *args,
                       "--unused-attrs-report-dir", str(reports))
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -397,8 +397,9 @@ def test_script_ignore(tmp_path):
     script = write(tmp_path, "prog.py", """\
         class Model:
             def __init__(self):
-                self.framework = 1  # noqa: W001
-                self.dead = "# noqa: W001"
+                self.framework = 1  # noqa: DC05
+                self.legacy = 1  # noqa: W001
+                self.dead = "# noqa: V101"
         Model()
         """)
     proc = run_tool(tmp_path, str(script))
