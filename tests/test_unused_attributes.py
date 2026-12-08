@@ -349,7 +349,9 @@ def test_local_factory_repeated_and_failed_access(tmp_path):
             return Local()
 
         make()
-        assert make().live == 1
+        second = make()
+        type(second).runtime_marker = True
+        assert second.live == 1
         """)
     proc = run_tool(tmp_path)
     assert proc.returncode == 0, proc.stderr
@@ -593,3 +595,22 @@ def test_xdist_collection_crash_fails_incomplete_check(tmp_path):
     assert proc.returncode != 0, proc.stdout + proc.stderr
     assert "Incomplete results: missing worker evidence" in proc.stdout
     assert "INTERNALERROR" not in proc.stdout + proc.stderr
+
+def test_excluded_test_class_write_does_not_fail_scan(tmp_path):
+    write(tmp_path, "app.py", """\
+        class Registry:
+            def __init__(self):
+                self.live = 1
+        """)
+    write(tmp_path, "test_app.py", """\
+        from app import Registry
+
+        def test_registry():
+            Registry.test_marker = True
+            assert vars(Registry())["live"] == 1
+        """)
+    proc = run_pytest(tmp_path, "--unused-attrs", "--unused-attrs-fail",
+                      "--unused-attrs-exclude-module", "^test_")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "1 passed" in proc.stdout
+    assert not warnings_of(proc)
