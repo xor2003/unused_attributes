@@ -29,6 +29,7 @@ from . import _hot
 from ._static import Analysis, ClassInfo
 
 _CLASS_BOUND = 8
+_CLASSMETHOD_WRITE = 16
 _EVENTS = sys.monitoring.events
 _MISSING = sys.monitoring.MISSING
 
@@ -91,7 +92,7 @@ def _track_frozen_init(cls, counts, writes):
     # Use the dataclass classification for postponed annotations as well.
     for name, item in cls.__dataclass_fields__.items():
         if name in counts and item._field_type is _FIELD_INITVAR:
-            counts[name] &= ~_CLASS_BOUND
+            counts[name] &= ~(_CLASS_BOUND | _CLASSMETHOD_WRITE)
     if not stored_fields:
         return
     slots = {
@@ -102,7 +103,7 @@ def _track_frozen_init(cls, counts, writes):
     # Frozen initializers bypass the setattr wrapper via object.__setattr__.
     # Class defaults and unpopulated slots alone are not instance writes.
     for name in stored_fields:
-        counts[name] &= ~_CLASS_BOUND
+        counts[name] &= ~(_CLASS_BOUND | _CLASSMETHOD_WRITE)
     original = cls.__init__
 
     @wraps(original)
@@ -266,6 +267,8 @@ class Tracker:
                     counts[name] = _hot.READ if name in bi.statically_read else 0
                     if bi.bulk_introspected:
                         counts[name] |= _hot.INDIRECT
+                    if site.classmethod_write:
+                        counts[name] |= _CLASSMETHOD_WRITE
                     if site.class_level and name in vars(base):
                         counts[name] |= _CLASS_BOUND
                     sites[name] = (site.file, site.line, site.display,
@@ -442,12 +445,14 @@ class Tracker:
                 report.exercised.append(cname)
             else:
                 report.uninstantiated.append(cname)
+            namespace = vars(rec.cls)
             for name, flags in rec.counts.items():
                 if name in rec.reads:
                     flags |= _hot.READ
                 if indirect:
                     flags |= _hot.INDIRECT
-                if name in rec.writes or (active and flags & _CLASS_BOUND):
+                class_bound = flags & _CLASS_BOUND or (flags & _CLASSMETHOD_WRITE and name in namespace)
+                if name in rec.writes or (active and class_bound):
                     flags |= _hot.WRITTEN
                 site = rec.sites[name]
                 if site[0] not in self._excluded_files and site[:2] not in self._suppressed_sites:

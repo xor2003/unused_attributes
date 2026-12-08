@@ -46,6 +46,7 @@ class AttrSite:
     line: int
     display: str          # attribute name as written in the source
     class_level: bool = False
+    classmethod_write: bool = False
 
 
 @dataclass
@@ -139,11 +140,12 @@ class _Visitor(ast.NodeVisitor):
 
     # ---- attribute recording -------------------------------------------
 
-    def _record_write(self, qualname: str, attr: str, node, class_level: bool):
+    def _record_write(self, qualname: str, attr: str, node, class_level: bool, *,
+                      classmethod_write: bool = False):
         info = self._class_info(qualname)
         mangled = _mangle(info.qualname.rsplit(".", 1)[-1], attr)
         info.written.setdefault(
-            mangled, AttrSite(self.filename, node.lineno, attr, class_level))
+            mangled, AttrSite(self.filename, node.lineno, attr, class_level, classmethod_write))
 
     def _record_read(self, qualname: str, attr: str):
         info = self._class_info(qualname)
@@ -245,7 +247,8 @@ class _Visitor(ast.NodeVisitor):
               and self._is_self_name(node.value, self_name)):
             if isinstance(node.ctx, ast.Store):
                 class_level = bool(self._scope().get("is_classmethod"))
-                self._record_write(owner, node.attr, node, class_level)
+                self._record_write(owner, node.attr, node, class_level,
+                                   classmethod_write=class_level)
             else:  # del self.x counts as a read of the name
                 self._record_read(owner, node.attr)
         self.generic_visit(node)
@@ -319,7 +322,9 @@ class _Visitor(ast.NodeVisitor):
                 elif func_name == "setattr" and len(node.args) >= 3:
                     const = self._const_str(node.args[1])
                     if const is not None:
-                        self._record_write(owner, const, node, class_level=False)
+                        class_level = bool(self._scope().get("is_classmethod"))
+                        self._record_write(owner, const, node, class_level,
+                                           classmethod_write=class_level)
                 elif func_name in _BULK_INTROSPECTION or func_name in ("copy", "deepcopy", "dumps"):
                     info.bulk_introspected = True
         self.generic_visit(node)
@@ -330,9 +335,24 @@ def _module_name(path: str, root: str) -> str:
     parts = rel.split(os.sep)
     if parts[-1] == "__init__.py":
         parts = parts[:-1]
-    else:
-        parts[-1] = os.path.splitext(parts[-1])[0]
+    elif parts[-1].endswith(".py"):
+        parts[-1] = parts[-1][:-3]
     return ".".join(p for p in parts if p and p != ".")
+
+
+_PYTHON_SHEBANG = re.compile(
+    rb"^#![ \t]*(?:[^ \t\r\n]*/)?"
+    rb"(?:env(?:[ \t]+-S)?[ \t]+)?"
+    rb"(?:pythonw?|pypy)(?:[0-9]+(?:\.[0-9]+)*)?(?=[ \t\r\n]|$)"
+)
+
+
+def _has_python_shebang(path: str) -> bool:
+    try:
+        with open(path, "rb") as stream:
+            return bool(_PYTHON_SHEBANG.match(stream.readline(256)))
+    except OSError:
+        return False
 
 
 def iter_python_files(root: str):
@@ -343,15 +363,18 @@ def iter_python_files(root: str):
         dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS
                        and not d.startswith(".")]
         for name in filenames:
-            if name.endswith(".py"):
-                yield os.path.join(dirpath, name)
+            path = os.path.join(dirpath, name)
+            if name.endswith(".py") or (not os.path.splitext(name)[1]
+                                        and os.path.isfile(path)
+                                        and _has_python_shebang(path)):
+                yield path
 
 
 def _restore(rows, module, path):
     classes = {}
     for name, line, writes, reads, methods, bulk, dataclass_type in rows:
-        sites = {key: AttrSite(path, lineno, display, level)
-                 for key, lineno, display, level in writes}
+        sites = {key: AttrSite(path, lineno, display, level, classmethod_write)
+                 for key, lineno, display, level, classmethod_write in writes}
         classes[name] = ClassInfo(module=module, qualname=name, file=path, line=line,
                                   written=sites, statically_read=set(reads),
                                   method_qualnames=set(methods), bulk_introspected=bulk,
@@ -362,7 +385,7 @@ def _restore(rows, module, path):
 def _save(cache_file, digest, classes, reads, suppressed):
     rows = []
     for info in classes.values():
-        writes = [[key, site.line, site.display, site.class_level]
+        writes = [[key, site.line, site.display, site.class_level, site.classmethod_write]
                   for key, site in info.written.items()]
         rows.append([info.qualname, info.line, writes, sorted(info.statically_read),
                      sorted(info.method_qualnames), info.bulk_introspected,

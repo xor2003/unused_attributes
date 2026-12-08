@@ -24,6 +24,9 @@ works in two stages:
     unused_attributes <script.py> [script args...]
     python -m unused_attributes <script.py> [script args...]
 
+Source discovery includes `.py` files and extensionless files with a Python
+shebang. Extensionless scripts work with the same CLI.
+
 To get meaningful results the run should exercise the code — typically run
 it against your test suite entry point or your app's main script.
 
@@ -135,7 +138,9 @@ Run the source checks locally:
   Attributes in unexercised code paths may be falsely reported; classes
   that are never instantiated are listed as notes instead.
 * V101 requires a successful instance write or an observed class binding on
-  an exercised class. Reading an instance dictionary or requesting a pickle
+  an exercised class. For classmethod assignments, the checker also looks
+  for the binding in the class namespace at the end of the run. Reading an
+  instance dictionary or requesting a pickle
   state hook marks unread fields on that class as possible indirect reads.
 * Reads that bypass `__getattribute__` are invisible: `obj.__dict__["x"]`,
   `vars(obj)`, `pickle`/`copyreg` `__reduce__` internals. The static pass

@@ -614,3 +614,29 @@ def test_excluded_test_class_write_does_not_fail_scan(tmp_path):
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "1 passed" in proc.stdout
     assert not warnings_of(proc)
+
+
+@pytest.mark.parametrize("shebang", ["#!/usr/bin/python3", "#!/usr/bin/env -S python3 -u"])
+def test_classmethod_writes_in_extensionless_script(tmp_path, shebang):
+    write(tmp_path, "runner", shebang + "\n" + textwrap.dedent("""\
+        class Registry:
+            @classmethod
+            def configure(cls, optional=False):
+                cls.dead = 1
+                cls.live = 2
+                setattr(cls, "also_dead", 3)
+                if optional:
+                    cls.unwritten = 4
+
+        Registry.configure()
+        assert Registry.live == 2
+        """))
+    write(tmp_path, "shell-tool", "#!/bin/sh\nclass Wrong:\n    dead = 1\n")
+    proc = run_tool(tmp_path, "--verbose", "runner")
+    assert proc.returncode == 0, proc.stderr
+    findings = warnings_of(proc)
+    assert len(findings) == 2
+    assert any("runner:" in line and "attribute 'dead'" in line for line in findings)
+    assert any("attribute 'also_dead'" in line for line in findings)
+    assert "'unwritten': write unobserved" in proc.stderr
+    assert "shell-tool" not in proc.stderr
