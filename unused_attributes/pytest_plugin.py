@@ -10,14 +10,31 @@ from __future__ import annotations
 import json
 import os
 import re
+from typing import TYPE_CHECKING, Any, TypedDict
+
+if TYPE_CHECKING:
+    from _pytest.terminal import TerminalReporter
+    from xdist.workermanage import WorkerController
 
 import pytest
 
-from ._runtime import Tracker
+from ._runtime import Report, Tracker
 from ._static import analyze, prepare_cache
 
 
-def pytest_addoption(parser, pluginmanager):
+class WorkerReport(TypedDict):
+    exercised: list[str]
+    unexercised: list[str]
+    uninstantiated: list[str]
+    evidence: list[list[Any]]
+
+
+_TRACKER = pytest.StashKey[Tracker]()
+_WORKERS = pytest.StashKey[list[WorkerReport | None]]()
+_ROOT = pytest.StashKey[str]()
+
+
+def pytest_addoption(parser: pytest.Parser, pluginmanager: pytest.PytestPluginManager) -> None:
     # Explicit -p imports the module before pytest scans installed entry points.
     # Keep the historical entry point (including -p no:unused_attributes).
     if pluginmanager.hasplugin(__name__):
@@ -39,10 +56,10 @@ def pytest_addoption(parser, pluginmanager):
                          "controller's terminal summary)")
 
 
-def pytest_configure(config):
+def pytest_configure(config: pytest.Config) -> None:
     if not config.getoption("--unused-attrs"):
         return
-    root = config.getoption("--unused-attrs-root") or str(config.rootdir)
+    root = config.getoption("--unused-attrs-root") or str(config.rootpath)
     verbose = config.getoption("verbose", 0) > 0
     excluded = tuple(config.getoption("--unused-attrs-exclude-module"))
     cache_dir = None
@@ -57,20 +74,20 @@ def pytest_configure(config):
         raise pytest.UsageError(f"invalid module exclusion regex: {exc}") from exc
     tracker = Tracker(analysis, verbose=verbose)
     tracker.start(register_exit=False)
-    config._unused_attrs_tracker = tracker
-    config._unused_attrs_workers = []
-    config._unused_attrs_root = os.path.abspath(root)
+    config.stash[_TRACKER] = tracker
+    config.stash[_WORKERS] = []
+    config.stash[_ROOT] = os.path.abspath(root)
 
 
 @pytest.hookimpl(optionalhook=True)
-def pytest_testnodedown(node, error):
+def pytest_testnodedown(node: WorkerController, error: object) -> None:
     config = node.config
-    if hasattr(config, "_unused_attrs_workers"):
-        config._unused_attrs_workers.append(
+    if _WORKERS in config.stash:
+        config.stash[_WORKERS].append(
             None if error else (getattr(node, "workeroutput", None) or {}).get("unused_attrs"))
 
 
-def _merge_workers(result, workers, root):
+def _merge_workers(result: Report, workers: list[WorkerReport | None], root: str) -> None:
     exercised = set(result.exercised)
     unexercised = set(result.unexercised)
     skipped = set(result.uninstantiated)
@@ -80,22 +97,22 @@ def _merge_workers(result, workers, root):
         exercised.update(worker["exercised"])
         unexercised.update(worker["unexercised"])
         skipped.update(worker["uninstantiated"])
-        for path, line, name, owner, flags in worker["evidence"]:
-            result.observe((os.path.join(root, path), line, name, owner), flags)
+        for path, line, name, owner, flags, *target in worker["evidence"]:
+            result.observe((os.path.join(root, path), line, name, owner), flags, *target)
     result.exercised = sorted(exercised)
     result.unexercised = sorted(unexercised - exercised - skipped)
     result.uninstantiated = sorted(skipped - exercised)
     result.render()
 
 
-def pytest_sessionfinish(session, exitstatus):
-    tracker = getattr(session.config, "_unused_attrs_tracker", None)
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    tracker = session.config.stash.get(_TRACKER, None)
     if tracker is None:
         return
     result = tracker.finish()
     config = session.config
-    root = config._unused_attrs_root
-    workers = config._unused_attrs_workers
+    root = config.stash[_ROOT]
+    workers = config.stash[_WORKERS]
     if workers:
         _merge_workers(result, workers, root)
     outdir = config.getoption("--unused-attrs-report-dir")
@@ -107,8 +124,8 @@ def pytest_sessionfinish(session, exitstatus):
             "worker": wid, "complete": complete, "lines": result.lines, "notes": result.notes,
             "exercised": result.exercised, "unexercised": result.unexercised,
             "uninstantiated": result.uninstantiated,
-            "evidence": [[os.path.relpath(path, root), line, name, owner, flags]
-                         for (path, line, name), (owner, flags)
+            "evidence": [[os.path.relpath(path, root), line, name, owner, flags, *([target] if target else [])]
+                         for (path, line, name, target), (owner, flags)
                          in result.evidence.items()],
         }
         if is_worker:
@@ -122,13 +139,13 @@ def pytest_sessionfinish(session, exitstatus):
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
-def pytest_terminal_summary(terminalreporter, exitstatus, config):
-    tracker = getattr(config, "_unused_attrs_tracker", None)
+def pytest_terminal_summary(terminalreporter: TerminalReporter, exitstatus: int, config: pytest.Config) -> None:
+    tracker = config.stash.get(_TRACKER, None)
     if tracker is None:
         return
     result = tracker.finish()
     terminalreporter.section("unused attributes")
-    if None in config._unused_attrs_workers:
+    if None in config.stash[_WORKERS]:
         terminalreporter.line(
             "Incomplete results: missing worker evidence. Findings are provisional.")
         if not result.lines:

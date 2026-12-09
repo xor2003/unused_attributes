@@ -22,15 +22,15 @@ jobs:
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
           "$(go env GOPATH)/bin/actionlint"
       - name: Install linters
-        run: pip install "ruff==0.16.10" "mypy==2.4.0" "lizard==1.24.1" "pytest>=8"
+        run: pip install "ruff==0.16.10" "ty==1.3.0" "lizard==1.24.1" "pytest>=8" pytest-xdist setuptools Cython
       - name: ruff
         run: ruff check .
-      - name: mypy
-        run: mypy
+      - name: ty
+        run: ty check --error-on-warning
       - name: lizard (cyclomatic complexity)
-        run: lizard unused_attributes/ tests/ test.py -x"*_hot.c"
+        run: lizard -C 15 -i 0 unused_attributes/ tests/ setup.py test.py -x"*_hot.c"
       - name: basta (dead code)
-        run: npx --yes basta@0.3.0 .
+        run: npx --yes basta@0.3.0 --exit-code 1 .
 
   test:
     runs-on: ubuntu-latest
@@ -88,3 +88,15 @@ jobs:
           grep -F "class Model attribute 'metadata' was never read" result.txt
           sed -i "s/self.metadata = 1$/self.metadata = 1  # noqa: V101/" test_installed.py
           pytest -q --unused-attrs --unused-attrs-fail test_installed.py
+
+  required-checks:
+    runs-on: ubuntu-latest
+    needs: [lint, test, distribution]
+    if: ${{ always() }}
+    steps:
+      - name: Require lint, test and distribution success
+        env:
+          LINT: ${{ needs.lint.result }}
+          TEST: ${{ needs.test.result }}
+          DISTRIBUTION: ${{ needs.distribution.result }}
+        run: test "$LINT" = success && test "$TEST" = success && test "$DISTRIBUTION" = success

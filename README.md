@@ -119,7 +119,7 @@ instrumented attributes.
 
 ## Development
 
-    pip install -e .[dev]        # pytest, ruff, mypy, lizard
+    pip install -e .[dev]        # pytest, Ruff, ty, Lizard
 
 CI also checks workflow expressions with actionlint, validates pyproject metadata,
 builds a wheel from the source distribution, and checks the wheel contents
@@ -128,9 +128,9 @@ and rendering of the package description before testing an installed wheel.
 Run the source checks locally:
 
     ruff check .                 # style + correctness
-    mypy                         # type checking (config in pyproject.toml)
-    lizard unused_attributes/ tests/ test.py -x"*_hot.c"   # complexity
-    npx basta .                  # dead code (JS/TS/Python/Rust engine)
+    ty check --error-on-warning  # type checking
+    lizard -C 15 -i 0 unused_attributes/ tests/ setup.py test.py -x"*_hot.c"   # complexity
+    npx --yes basta@0.3.0 --exit-code 1 .                  # dead code (JS/TS/Python/Rust engine)
 
 ## Caveats
 
@@ -138,9 +138,9 @@ Run the source checks locally:
   Attributes in unexercised code paths may be falsely reported; classes
   that are never instantiated are listed as notes instead.
 * V101 requires a successful instance write or an observed class binding on
-  an exercised class. For classmethod assignments, the checker also looks
-  for the binding in the class namespace at the end of the run. Reading an
-  instance dictionary or requesting a pickle
+  an exercised class. For supported classmethod assignments, the checker
+  records the completed write on the receiver class even if the binding is
+  later deleted. Reading an instance dictionary or requesting a pickle
   state hook marks unread fields on that class as possible indirect reads.
 * Reads that bypass `__getattribute__` are invisible: `obj.__dict__["x"]`,
   `vars(obj)`, `pickle`/`copyreg` `__reduce__` internals. The static pass

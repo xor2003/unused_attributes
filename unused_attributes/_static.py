@@ -17,9 +17,11 @@ import re
 import sys
 import tempfile
 import tokenize
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
+from typing import Any
 
 _SKIP_DIRS = {
     ".git", ".hg", ".svn", ".tox", ".nox", ".venv", "venv", "env",
@@ -60,6 +62,8 @@ class ClassInfo:
     method_qualnames: set[str] = field(default_factory=set)
     bulk_introspected: bool = False  # vars(self) / self.__dict__ / asdict(self) seen
     is_dataclass: bool = False
+    class_writes: dict[str, list[tuple[int, int, str, bool]]] = field(default_factory=dict)
+    write_lines: dict[str, set[int]] = field(default_factory=dict, compare=False)
 
     @property
     def key(self) -> tuple[str, str]:
@@ -72,6 +76,7 @@ class Analysis:
     classes: dict[str, dict[str, ClassInfo]] = field(default_factory=dict)
     global_attr_reads: set[str] = field(default_factory=set)
     suppressed_sites: set[tuple[str, int]] = field(default_factory=set)
+    suppressed_attributes: set[tuple[str, int, str]] = field(default_factory=set)
     excluded_files: set[str] = field(default_factory=set)
 
     def candidates(self) -> dict[tuple[str, str], ClassInfo]:
@@ -84,8 +89,14 @@ class Analysis:
         return out
 
 
+ClassWrite = tuple[int, int, str, bool]
+CacheRow = tuple[str, int, list[tuple[str, int, str, bool, bool]], list[str],
+                 list[str], bool, bool, dict[str, list[ClassWrite]]]
+FileFacts = tuple[dict[str, ClassInfo], set[str], set[int], set[tuple[int, str]]]
+
+
 class _Visitor(ast.NodeVisitor):
-    def __init__(self, module: str, filename: str):
+    def __init__(self, module: str, filename: str) -> None:
         self.module = module
         self.filename = filename
         # scope stack entries: dict(kind='module'|'class'|'func', name=..., ...)
@@ -98,11 +109,11 @@ class _Visitor(ast.NodeVisitor):
 
     # ---- scope helpers -------------------------------------------------
 
-    def _scope(self):
+    def _scope(self) -> dict[str, Any]:
         return self.stack[-1]
 
     def _push(self, kind: str, name: str, *,
-              is_method: bool = False, first_arg: str | None = None):
+              is_method: bool = False, first_arg: str | None = None) -> str:
         if self.stack[-1]["kind"] == "func":
             self.qual_parts.append("<locals>")
         self.qual_parts.append(name)
@@ -119,7 +130,7 @@ class _Visitor(ast.NodeVisitor):
                            "self_name": self_name, "self_owner": self_owner})
         return qualname
 
-    def _pop(self):
+    def _pop(self) -> None:
         self.stack.pop()
         self.qual_parts.pop()
         if self.qual_parts and self.qual_parts[-1] == "<locals>":
@@ -140,34 +151,38 @@ class _Visitor(ast.NodeVisitor):
 
     # ---- attribute recording -------------------------------------------
 
-    def _record_write(self, qualname: str, attr: str, node, class_level: bool, *,
-                      classmethod_write: bool = False):
+    def _record_write(self, qualname: str, attr: str, node: ast.expr | ast.AnnAssign, class_level: bool, *,
+                      classmethod_write: bool = False, literal: bool = False) -> None:
         info = self._class_info(qualname)
-        mangled = _mangle(info.qualname.rsplit(".", 1)[-1], attr)
+        mangled = attr if literal else _mangle(info.qualname.rsplit(".", 1)[-1], attr)
+        info.write_lines.setdefault(mangled, set()).add(node.lineno)
+        if classmethod_write:
+            info.class_writes.setdefault(self._scope()["qualname"], []).append(
+                (node.lineno, node.col_offset, mangled, literal))
         info.written.setdefault(
             mangled, AttrSite(self.filename, node.lineno, attr, class_level, classmethod_write))
 
-    def _record_read(self, qualname: str, attr: str):
+    def _record_read(self, qualname: str, attr: str) -> None:
         info = self._class_info(qualname)
         self.statically_read_add(info, attr)
 
     @staticmethod
-    def statically_read_add(info: ClassInfo, attr: str):
+    def statically_read_add(info: ClassInfo, attr: str) -> None:
         mangled = _mangle(info.qualname.rsplit(".", 1)[-1], attr)
         info.statically_read.add(mangled)
 
-    def _is_self_name(self, node, self_name: str | None) -> bool:
+    def _is_self_name(self, node: ast.AST, self_name: str | None) -> bool:
         return (self_name is not None
                 and isinstance(node, ast.Name) and node.id == self_name)
 
-    def _const_str(self, node) -> str | None:
+    def _const_str(self, node: ast.AST) -> str | None:
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             return node.value
         return None
 
     # ---- visitors -------------------------------------------------------
 
-    def visit_ClassDef(self, node: ast.ClassDef):
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
         for expr in node.decorator_list + node.bases:
             self.visit(expr)
         for kw in node.keywords:
@@ -182,7 +197,7 @@ class _Visitor(ast.NodeVisitor):
             self.visit(stmt)
         self._pop()
 
-    def _decorator_names(self, node) -> set[str]:
+    def _decorator_names(self, node: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
         names = set()
         for dec in getattr(node, "decorator_list", []):
             target = dec.func if isinstance(dec, ast.Call) else dec
@@ -192,18 +207,18 @@ class _Visitor(ast.NodeVisitor):
                 names.add(target.attr)
         return names
 
-    def visit_FunctionDef(self, node):
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._visit_function(node)
 
-    def visit_AsyncFunctionDef(self, node):
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
         self._visit_function(node)
 
-    def visit_Lambda(self, node: ast.Lambda):
+    def visit_Lambda(self, node: ast.Lambda) -> None:
         self._push("func", "<lambda>")
         self.visit(node.body)
         self._pop()
 
-    def _visit_function(self, node):
+    def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         decs = self._decorator_names(node)
         is_method = self.stack[-1]["kind"] == "class" and "staticmethod" not in decs
         first_arg = None
@@ -227,7 +242,7 @@ class _Visitor(ast.NodeVisitor):
             self.visit(stmt)
         self._pop()
 
-    def visit_ListComp(self, node):
+    def visit_ListComp(self, node: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp) -> None:
         self.comp_depth += 1
         self.generic_visit(node)
         self.comp_depth -= 1
@@ -236,7 +251,7 @@ class _Visitor(ast.NodeVisitor):
     visit_DictComp = visit_ListComp
     visit_GeneratorExp = visit_ListComp
 
-    def visit_Attribute(self, node: ast.Attribute):
+    def visit_Attribute(self, node: ast.Attribute) -> None:
         self_name, owner = self._self()
         if isinstance(node.ctx, ast.Load):
             self.global_reads.add(node.attr)
@@ -253,7 +268,7 @@ class _Visitor(ast.NodeVisitor):
                 self._record_read(owner, node.attr)
         self.generic_visit(node)
 
-    def _record_attr_load(self, owner, self_name, node: ast.Attribute):
+    def _record_attr_load(self, owner: str, self_name: str | None, node: ast.Attribute) -> None:
         base = node.value
         if self._is_self_name(base, self_name):
             if node.attr == "__dict__":
@@ -270,7 +285,7 @@ class _Visitor(ast.NodeVisitor):
               and self._is_self_name(base.value, self_name)):
             self._record_read(owner, node.attr)
 
-    def visit_Name(self, node: ast.Name):
+    def visit_Name(self, node: ast.Name) -> None:
         # class-body assignment:  class C: x = 1   ->  class attribute
         if (self._scope()["kind"] == "class" and self.comp_depth == 0):
             qualname = self._scope()["qualname"]
@@ -281,7 +296,7 @@ class _Visitor(ast.NodeVisitor):
             elif isinstance(node.ctx, (ast.Load, ast.Del)):
                 self._record_read(qualname, node.id)
 
-    def visit_AugAssign(self, node: ast.AugAssign):
+    def visit_AugAssign(self, node: ast.AugAssign) -> None:
         # "self.x += 1" both reads and writes x
         self_name, owner = self._self()
         if (owner is not None and isinstance(node.target, ast.Attribute)
@@ -289,7 +304,7 @@ class _Visitor(ast.NodeVisitor):
             self._record_read(owner, node.target.attr)
         self.generic_visit(node)
 
-    def visit_AnnAssign(self, node: ast.AnnAssign):
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         # class-body "x: int" -- a real write for dataclasses/annotated
         # assignments with a value, a bare annotation otherwise
         if (self._scope()["kind"] == "class"
@@ -305,28 +320,36 @@ class _Visitor(ast.NodeVisitor):
             return
         self.generic_visit(node)
 
-    def visit_Call(self, node: ast.Call):
+    def _record_builtin_access(self, owner: str, function: str, node: ast.Call) -> None:
+        if len(node.args) < 2:
+            return
+        name = self._const_str(node.args[1])
+        if name is None:
+            return
+        if function in ("getattr", "hasattr"):
+            self._class_info(owner).statically_read.add(name)
+        elif function == "setattr" and len(node.args) >= 3:
+            class_level = bool(self._scope().get("is_classmethod"))
+            self._record_write(owner, name, node, class_level,
+                               classmethod_write=class_level, literal=True)
+
+    def visit_Call(self, node: ast.Call) -> None:
         self_name, owner = self._self()
-        if owner is not None and node.args:
+        if owner is not None and node.args and self._is_self_name(node.args[0], self_name):
             func = node.func
-            func_name = (func.id if isinstance(func, ast.Name)
-                         else func.attr if isinstance(func, ast.Attribute)
-                         else None)
-            arg0 = node.args[0]
-            if self._is_self_name(arg0, self_name):
-                info = self._class_info(owner)
-                if func_name in ("getattr", "hasattr") and len(node.args) >= 2:
-                    const = self._const_str(node.args[1])
-                    if const is not None:
-                        self.statically_read_add(info, const)
-                elif func_name == "setattr" and len(node.args) >= 3:
-                    const = self._const_str(node.args[1])
-                    if const is not None:
-                        class_level = bool(self._scope().get("is_classmethod"))
-                        self._record_write(owner, const, node, class_level,
-                                           classmethod_write=class_level)
-                elif func_name in _BULK_INTROSPECTION or func_name in ("copy", "deepcopy", "dumps"):
-                    info.bulk_introspected = True
+            function: str | None
+            builtin: str | None
+            if isinstance(func, ast.Name):
+                function = builtin = func.id
+            elif isinstance(func, ast.Attribute):
+                function = func.attr
+                builtin = function if isinstance(func.value, ast.Name) and func.value.id == "builtins" else None
+            else:
+                function = builtin = None
+            if builtin in ("getattr", "hasattr", "setattr"):
+                self._record_builtin_access(owner, builtin, node)
+            elif function in _BULK_INTROSPECTION or function in ("copy", "deepcopy", "dumps"):
+                self._class_info(owner).bulk_introspected = True
         self.generic_visit(node)
 
 
@@ -355,7 +378,7 @@ def _has_python_shebang(path: str) -> bool:
         return False
 
 
-def iter_python_files(root: str):
+def iter_python_files(root: str) -> Iterator[str]:
     if os.path.isfile(root):
         yield os.path.abspath(root)
         return
@@ -370,32 +393,34 @@ def iter_python_files(root: str):
                 yield path
 
 
-def _restore(rows, module, path):
+def _restore(rows: list[CacheRow], module: str, path: str) -> dict[str, ClassInfo]:
     classes = {}
-    for name, line, writes, reads, methods, bulk, dataclass_type in rows:
+    for name, line, writes, reads, methods, bulk, dataclass_type, class_writes in rows:
         sites = {key: AttrSite(path, lineno, display, level, classmethod_write)
                  for key, lineno, display, level, classmethod_write in writes}
         classes[name] = ClassInfo(module=module, qualname=name, file=path, line=line,
                                   written=sites, statically_read=set(reads),
                                   method_qualnames=set(methods), bulk_introspected=bulk,
-                                  is_dataclass=dataclass_type)
+                                  is_dataclass=dataclass_type,
+                                  class_writes={k: [tuple(v) for v in entries]
+                                                for k, entries in class_writes.items()})
     return classes
 
 
-def _save(cache_file, digest, classes, reads, suppressed):
+def _save(cache_file: Path, digest: str, classes: dict[str, ClassInfo], reads: set[str], suppressed: set[int], attributes: set[tuple[int, str]]) -> None:
     rows = []
     for info in classes.values():
         writes = [[key, site.line, site.display, site.class_level, site.classmethod_write]
                   for key, site in info.written.items()]
         rows.append([info.qualname, info.line, writes, sorted(info.statically_read),
                      sorted(info.method_qualnames), info.bulk_introspected,
-                     info.is_dataclass])
+                     info.is_dataclass, info.class_writes])
     # Workers may scan the same file concurrently. Publish only complete JSON.
     fd, name = tempfile.mkstemp(dir=cache_file.parent)
     temp_path = Path(name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump([digest, rows, sorted(reads), sorted(suppressed)], stream)
+            json.dump([digest, rows, sorted(reads), sorted(suppressed), sorted(attributes)], stream)
         temp_path.replace(cache_file)
     finally:
         temp_path.unlink(missing_ok=True)
@@ -412,21 +437,10 @@ def _suppresses_warning(comment: str) -> bool:
     return not {"V101", "DC05"}.isdisjoint(re.split(r"[,\s]+", codes.upper()))
 
 
-def _file_facts(path, module, cache_dir, reads_only=False):
-    source = Path(path).read_bytes()
-    if cache_dir is not None:
-        key = hashlib.sha256(os.fsencode(path) + bytes([reads_only])).hexdigest()
-        cache_file = cache_dir / key
-        digest = hashlib.sha256(source).hexdigest()
-        try:
-            saved_digest, rows, reads, suppressed = json.loads(cache_file.read_bytes())
-            if saved_digest == digest:
-                return _restore(rows, module, path), set(reads), set(suppressed)
-        except (OSError, ValueError, TypeError, KeyError):
-            pass
-
+def _scan_source(source: bytes, path: str, module: str, reads_only: bool) -> FileFacts:
     tree = ast.parse(source.decode("utf-8"), filename=path)
     suppressed = set()
+    attributes = set()
     if reads_only:
         classes = {}
         reads = {node.attr for node in ast.walk(tree)
@@ -441,12 +455,34 @@ def _file_facts(path, module, cache_dir, reads_only=False):
                 if token.type == tokenize.COMMENT
                 and _suppresses_warning(token.string)
             }
+        attributes = {
+            (info.written[name].line, info.written[name].display)
+            for info in classes.values() for name, lines in info.write_lines.items()
+            if not suppressed.isdisjoint(lines)
+        }
+    return classes, reads, suppressed, attributes
+
+
+def _file_facts(path: str, module: str, cache_dir: Path | None, reads_only: bool=False) -> FileFacts:
+    source = Path(path).read_bytes()
+    if cache_dir is not None:
+        key = hashlib.sha256(os.fsencode(path) + bytes([reads_only])).hexdigest()
+        cache_file = cache_dir / key
+        digest = hashlib.sha256(source).hexdigest()
+        try:
+            saved_digest, rows, reads, suppressed, attributes = json.loads(cache_file.read_bytes())
+            if saved_digest == digest:
+                return _restore(rows, module, path), set(reads), set(suppressed), {tuple(site) for site in attributes}
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+
+    classes, reads, suppressed, attributes = _scan_source(source, path, module, reads_only)
     if cache_dir is not None:
         try:
-            _save(cache_file, digest, classes, reads, suppressed)
+            _save(cache_file, digest, classes, reads, suppressed, attributes)
         except OSError:
             pass  # An unwritable cache must not change the analysis.
-    return classes, reads, suppressed
+    return classes, reads, suppressed, attributes
 
 
 def prepare_cache(directory: Path) -> Path:
@@ -457,9 +493,10 @@ def prepare_cache(directory: Path) -> Path:
     return directory
 
 
-def analyze_file(path: str, module: str, analysis: Analysis, cache_dir=None):
-    classes, reads, suppressed = _file_facts(path, module, cache_dir)
+def analyze_file(path: str, module: str, analysis: Analysis, cache_dir: Path | None=None) -> None:
+    classes, reads, suppressed, attributes = _file_facts(path, module, cache_dir)
     analysis.suppressed_sites.update((path, line) for line in suppressed)
+    analysis.suppressed_attributes.update((path, line, name) for line, name in attributes)
     analysis.classes.setdefault(module, {}).update(classes)
     analysis.global_attr_reads.update(reads)
 
@@ -488,7 +525,7 @@ def analyze(root: str, skip: frozenset[str] = frozenset(), *,
            for info in classes.values() for site in info.written.values()):
         for path in analysis.excluded_files:
             try:
-                _, reads, _ = _file_facts(path, "", cache_dir, reads_only=True)
+                _, reads, _, _ = _file_facts(path, "", cache_dir, reads_only=True)
                 analysis.global_attr_reads.update(reads)
             except (SyntaxError, OSError, UnicodeDecodeError):
                 continue

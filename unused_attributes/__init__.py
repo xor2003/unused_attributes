@@ -13,16 +13,17 @@ import os
 import re
 import runpy
 import sys
+from collections.abc import Sequence
 
 from ._runtime import Tracker
 from ._static import _module_name, analyze
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 __all__ = ["Tracker", "analyze", "main"]
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None=None) -> None:
     parser = argparse.ArgumentParser(
         prog="unused_attributes",
         description="Find class attributes that are assigned but never read "

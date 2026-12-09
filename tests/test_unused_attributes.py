@@ -3,13 +3,15 @@ import os
 import subprocess
 import sys
 import textwrap
+from pathlib import Path
+from typing import Never
 
 import pytest
 
 PKG = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def run_tool(script_dir, script="prog.py", *extra):
+def run_tool(script_dir: Path, script: str="prog.py", *extra: str) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env["PYTHONPATH"] = PKG + os.pathsep + env.get("PYTHONPATH", "")
     proc = subprocess.run(
@@ -19,17 +21,17 @@ def run_tool(script_dir, script="prog.py", *extra):
     return proc
 
 
-def write(tmp_path, name, source):
+def write(tmp_path: Path, name: str, source: str) -> Path:
     p = tmp_path / name
     p.write_text(textwrap.dedent(source))
     return p
 
 
-def warnings_of(proc):
+def warnings_of(proc: subprocess.CompletedProcess[str]) -> list[str]:
     return [l for l in proc.stdout.splitlines() if "V101" in l]
 
 
-def test_basic(tmp_path):
+def test_basic(tmp_path: Path) -> None:
     write(tmp_path, "prog.py", """\
         class C:
             def __init__(self):
@@ -45,7 +47,7 @@ def test_basic(tmp_path):
     assert "'used'" not in out[0]
 
 
-def test_external_write_and_getattr(tmp_path):
+def test_external_write_and_getattr(tmp_path: Path) -> None:
     write(tmp_path, "prog.py", """\
         class C:
             def __init__(self):
@@ -60,7 +62,7 @@ def test_external_write_and_getattr(tmp_path):
     assert "'extra'" in out[0]
 
 
-def test_subclass_aggregation(tmp_path):
+def test_subclass_aggregation(tmp_path: Path) -> None:
     write(tmp_path, "prog.py", """\
         class A:
             def __init__(self):
@@ -86,7 +88,7 @@ def test_subclass_aggregation(tmp_path):
     assert len(names) == 2
 
 
-def test_static_and_classmethod(tmp_path):
+def test_static_and_classmethod(tmp_path: Path) -> None:
     write(tmp_path, "prog.py", """\
         class Sm:
             def __init__(self):
@@ -109,7 +111,7 @@ def test_static_and_classmethod(tmp_path):
     assert out == []
 
 
-def test_imported_module(tmp_path):
+def test_imported_module(tmp_path: Path) -> None:
     write(tmp_path, "helper.py", """\
         class H:
             def __init__(self):
@@ -128,7 +130,7 @@ def test_imported_module(tmp_path):
     assert "'dead'" in out[0] and "class H" in out[0]
 
 
-def test_dict_introspection_suppresses(tmp_path):
+def test_dict_introspection_suppresses(tmp_path: Path) -> None:
     write(tmp_path, "prog.py", """\
         class C:
             def __init__(self):
@@ -144,7 +146,7 @@ def test_dict_introspection_suppresses(tmp_path):
     assert out == []
 
 
-def test_main_guard_and_script_args(tmp_path):
+def test_main_guard_and_script_args(tmp_path: Path) -> None:
     write(tmp_path, "prog.py", """\
         import sys
         class C:
@@ -159,7 +161,7 @@ def test_main_guard_and_script_args(tmp_path):
     assert len(out) == 1 and "'dead'" in out[0]
 
 
-def test_never_instantiated_not_reported(tmp_path):
+def test_never_instantiated_not_reported(tmp_path: Path) -> None:
     write(tmp_path, "prog.py", """\
         class N:
             def __init__(self):
@@ -171,7 +173,7 @@ def test_never_instantiated_not_reported(tmp_path):
     assert "never exercised" in proc.stderr
 
 
-def test_local_class(tmp_path):
+def test_local_class(tmp_path: Path) -> None:
     write(tmp_path, "prog.py", """\
         def make():
             class L:
@@ -189,7 +191,7 @@ def test_local_class(tmp_path):
     assert "'dead'" in out[0] and "class make.<locals>.L" in out[0]
 
 
-def run_pytest(script_dir, *extra):
+def run_pytest(script_dir: Path, *extra: str) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env["PYTHONPATH"] = PKG + os.pathsep + env.get("PYTHONPATH", "")
     return subprocess.run(
@@ -200,7 +202,7 @@ def run_pytest(script_dir, *extra):
         check=False)
 
 
-def test_pytest_plugin(tmp_path):
+def test_pytest_plugin(tmp_path: Path) -> None:
     write(tmp_path, "app.py", """\
         class A:
             def __init__(self):
@@ -222,7 +224,7 @@ def test_pytest_plugin(tmp_path):
     assert "'live'" not in proc.stdout
 
 
-def test_pytest_plugin_fail_flag(tmp_path):
+def test_pytest_plugin_fail_flag(tmp_path: Path) -> None:
     write(tmp_path, "app.py", """\
         class A:
             def __init__(self):
@@ -238,7 +240,7 @@ def test_pytest_plugin_fail_flag(tmp_path):
     assert "attribute 'dead' was never read" in proc.stdout
 
 
-def test_pytest_plugin_off_by_default(tmp_path):
+def test_pytest_plugin_off_by_default(tmp_path: Path) -> None:
     write(tmp_path, "app.py", """\
         class A:
             def __init__(self):
@@ -250,7 +252,7 @@ def test_pytest_plugin_off_by_default(tmp_path):
     assert "unused attributes" not in proc.stdout
 
 
-def test_slots_and_dataclass(tmp_path):
+def test_slots_and_dataclass(tmp_path: Path) -> None:
     write(tmp_path, "prog.py", """\
         from dataclasses import dataclass, asdict
 
@@ -276,7 +278,7 @@ def test_slots_and_dataclass(tmp_path):
     assert len(out) == 1
     assert "'a'" in out[0] and "class S" in out[0]
 
-def test_write_evidence_and_indirect_access(tmp_path):
+def test_write_evidence_and_indirect_access(tmp_path: Path) -> None:
     script = write(tmp_path, "prog.py", """\
         import pickle
         from dataclasses import dataclass
@@ -307,7 +309,7 @@ def test_write_evidence_and_indirect_access(tmp_path):
     assert "'saved': possible indirect read" in proc.stderr
 
 
-def test_xdist_merges_field_evidence(tmp_path):
+def test_xdist_merges_field_evidence(tmp_path: Path) -> None:
     pytest.importorskip("xdist")
     write(tmp_path, "app.py", """\
         class A:
@@ -335,7 +337,7 @@ def test_xdist_merges_field_evidence(tmp_path):
         assert len(findings) == 1 and "'dead'" in findings[0]
 
 
-def test_local_factory_repeated_and_failed_access(tmp_path):
+def test_local_factory_repeated_and_failed_access(tmp_path: Path) -> None:
     write(tmp_path, "prog.py", """\
         def make():
             class Local:
@@ -359,7 +361,7 @@ def test_local_factory_repeated_and_failed_access(tmp_path):
     assert len(findings) == 1 and "'dead'" in findings[0]
 
 @pytest.mark.parametrize("parallel", [False, True])
-def test_ignore_framework_fields(tmp_path, parallel):
+def test_ignore_framework_fields(tmp_path: Path, parallel: bool) -> None:
     if parallel:
         pytest.importorskip("xdist")
     write(tmp_path, "app.py", """\
@@ -395,7 +397,7 @@ def test_ignore_framework_fields(tmp_path, parallel):
     assert summary["lines"] == summary["notes"] == summary["evidence"] == []
 
 
-def test_script_ignore(tmp_path):
+def test_script_ignore(tmp_path: Path) -> None:
     script = write(tmp_path, "prog.py", """\
         class Model:
             def __init__(self):
@@ -409,7 +411,7 @@ def test_script_ignore(tmp_path):
     assert len(findings) == 1 and "'dead'" in findings[0]
 
 
-def test_exclude_module_keeps_external_reads(tmp_path):
+def test_exclude_module_keeps_external_reads(tmp_path: Path) -> None:
     pkg = tmp_path / "generated"
     pkg.mkdir()
     write(pkg, "__init__.py", "")
@@ -447,7 +449,7 @@ def test_exclude_module_keeps_external_reads(tmp_path):
     assert any("attribute 'keep'" in line for line in lines)
 
 
-def test_static_cache_uses_content_and_recovers_from_corruption(tmp_path, monkeypatch):
+def test_static_cache_uses_content_and_recovers_from_corruption(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from unused_attributes import _static
 
     path = write(tmp_path, "app.py", "class A:\n    value = 1\n")
@@ -455,7 +457,7 @@ def test_static_cache_uses_content_and_recovers_from_corruption(tmp_path, monkey
     root = str(tmp_path)
     original = _static.analyze(root, cache_dir=cache)
     with monkeypatch.context() as patch:
-        def unexpected_parse(*args, **kwargs):
+        def unexpected_parse(*args: object, **kwargs: object) -> Never:
             pytest.fail("cached source was parsed again")
         patch.setattr(_static.ast, "parse", unexpected_parse)
         assert _static.analyze(root, cache_dir=cache) == original
@@ -468,7 +470,7 @@ def test_static_cache_uses_content_and_recovers_from_corruption(tmp_path, monkey
     next(cache.iterdir()).write_bytes(b"{")
     assert _static.analyze(root, cache_dir=cache) == refreshed
 
-def test_pytest_module_regex(tmp_path):
+def test_pytest_module_regex(tmp_path: Path) -> None:
     write(tmp_path, "test_example.py", """\
         class TestState:
             __test__ = False
@@ -488,7 +490,7 @@ def test_pytest_module_regex(tmp_path):
 
 
 @pytest.mark.parametrize("slots", [False, True])
-def test_frozen_dataclass_initialized_fields(tmp_path, slots):
+def test_frozen_dataclass_initialized_fields(tmp_path: Path, slots: bool) -> None:
     write(tmp_path, "prog.py", f"""\
         from __future__ import annotations
         from dataclasses import dataclass, field, FrozenInstanceError, InitVar
@@ -516,7 +518,7 @@ def test_frozen_dataclass_initialized_fields(tmp_path, slots):
     assert "attribute 'dead'" in findings[0]
 
 
-def test_distinct_classes_with_same_method_qualname(tmp_path):
+def test_distinct_classes_with_same_method_qualname(tmp_path: Path) -> None:
     for module in ("first", "second"):
         write(tmp_path, f"{module}.py", """\
             class Item:
@@ -544,7 +546,7 @@ def test_distinct_classes_with_same_method_qualname(tmp_path):
     assert len(findings) == 1 and "second.py:" in findings[0]
 
 
-def test_xdist_crash_preserves_partial_evidence(tmp_path):
+def test_xdist_crash_preserves_partial_evidence(tmp_path: Path) -> None:
     pytest.importorskip("xdist")
     write(tmp_path, "app.py", """\
         class Item:
@@ -579,7 +581,7 @@ def test_xdist_crash_preserves_partial_evidence(tmp_path):
     assert any(row[2] == "dead" for row in report["evidence"])
 
 
-def test_xdist_collection_crash_fails_incomplete_check(tmp_path):
+def test_xdist_collection_crash_fails_incomplete_check(tmp_path: Path) -> None:
     pytest.importorskip("xdist")
     write(tmp_path, "test_app.py", """\
         import os
@@ -596,7 +598,7 @@ def test_xdist_collection_crash_fails_incomplete_check(tmp_path):
     assert "Incomplete results: missing worker evidence" in proc.stdout
     assert "INTERNALERROR" not in proc.stdout + proc.stderr
 
-def test_excluded_test_class_write_does_not_fail_scan(tmp_path):
+def test_excluded_test_class_write_does_not_fail_scan(tmp_path: Path) -> None:
     write(tmp_path, "app.py", """\
         class Registry:
             def __init__(self):
@@ -617,7 +619,7 @@ def test_excluded_test_class_write_does_not_fail_scan(tmp_path):
 
 
 @pytest.mark.parametrize("shebang", ["#!/usr/bin/python3", "#!/usr/bin/env -S python3 -u"])
-def test_classmethod_writes_in_extensionless_script(tmp_path, shebang):
+def test_classmethod_writes_in_extensionless_script(tmp_path: Path, shebang: str) -> None:
     write(tmp_path, "runner", shebang + "\n" + textwrap.dedent("""\
         class Registry:
             @classmethod
@@ -640,3 +642,138 @@ def test_classmethod_writes_in_extensionless_script(tmp_path, shebang):
     assert any("attribute 'also_dead'" in line for line in findings)
     assert "'unwritten': write unobserved" in proc.stderr
     assert "shell-tool" not in proc.stderr
+
+
+def test_classmethod_write_evidence_survives_delete_and_caches(tmp_path: Path) -> None:
+    write(tmp_path, "prog.py", """\
+        import asyncio
+        import builtins
+        from functools import lru_cache
+
+        class Guard(type):
+            def __setattr__(cls, name, value):
+                if name == "refused":
+                    raise ValueError(name)
+                super().__setattr__(name, value)
+
+        class Base(metaclass=Guard):
+            @classmethod
+            @lru_cache(typed=True)
+            def configure(cls, enabled):
+                if not enabled:
+                    return
+                try:
+                    cls.refused = 0
+                except ValueError:
+                    pass
+                cls.persisted = 1
+                builtins.setattr(cls, "__literal", 2)
+
+            @classmethod
+            async def configure_async(cls):
+                cls.async_result = 3
+
+        class First(Base):
+            pass
+
+        class Second(Base):
+            pass
+
+        First.configure(True)
+        First.configure(True)
+        Second.configure(False)
+        type.__setattr__(Second, "refused", 9)
+        delattr(First, "persisted")
+        asyncio.run(First.configure_async())
+        assert "__literal" in vars(First)
+        """)
+    proc = run_tool(tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    findings = warnings_of(proc)
+    assert len(findings) == 3
+    for name in ("persisted", "__literal", "async_result"):
+        assert any(f"class First attribute '{name}'" in line for line in findings)
+
+
+def test_noqa_on_later_assignment_propagates_only_that_attribute(tmp_path: Path) -> None:
+    write(tmp_path, "prog.py", """\
+        class Item:
+            def __init__(self):
+                self.kept = self.ignored = 1
+                self.ignored = 2  # noqa: V101
+
+        Item()
+        """)
+    proc = run_tool(tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    findings = warnings_of(proc)
+    assert len(findings) == 1 and "attribute 'kept'" in findings[0]
+
+
+def test_unfrozen_initvar_default_is_not_an_attribute_write(tmp_path: Path) -> None:
+    write(tmp_path, "prog.py", """\
+        from __future__ import annotations
+        from dataclasses import InitVar, dataclass
+
+        @dataclass
+        class Item:
+            temporary: InitVar[int] = 2
+            dead: int = 1
+
+            def __post_init__(self, temporary):
+                assert temporary == 2
+
+        Item()
+        """)
+    proc = run_tool(tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    findings = warnings_of(proc)
+    assert len(findings) == 1 and "attribute 'dead'" in findings[0]
+
+
+def test_identical_classmethod_code_in_different_modules(tmp_path: Path) -> None:
+    for module in ("first", "second"):
+        write(tmp_path, f"{module}.py", """\
+            class Item:
+                @classmethod
+                def configure(cls):
+                    cls.dead = 1
+            """)
+    write(tmp_path, "prog.py", """\
+        import first
+        import second
+
+        first.Item.configure()
+        second.Item.configure()
+        """)
+    proc = run_tool(tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    findings = warnings_of(proc)
+    assert len(findings) == 2
+    assert any("first.py:" in line for line in findings)
+    assert any("second.py:" in line for line in findings)
+
+
+def test_warm_cache_preserves_assignment_suppressions_and_excluded_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from unused_attributes import _static
+
+    write(tmp_path, "app.py", """\
+        class Item:
+            class_value = 1
+            @classmethod
+            def configure(cls):
+                cls.ignored = 1
+                cls.ignored = 2  # noqa: V101
+        """)
+    write(tmp_path, "external.py", "from app import Item\nprint(Item.class_value)\n")
+    cache = _static.prepare_cache(tmp_path / "cache")
+    excluded = ("^external$",)
+    cold = _static.analyze(str(tmp_path), cache_dir=cache, exclude_modules=excluded)
+
+    def unexpected_parse(*args: object, **kwargs: object) -> Never:
+        pytest.fail("cached source was parsed again")
+    monkeypatch.setattr(_static.ast, "parse", unexpected_parse)
+    warm = _static.analyze(str(tmp_path), cache_dir=cache, exclude_modules=excluded)
+    assert cold == warm
+    assert any(name == "ignored" for _, _, name in warm.suppressed_attributes)
+    assert "class_value" in warm.classes["app"]["Item"].statically_read

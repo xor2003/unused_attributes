@@ -1,8 +1,9 @@
 #!/usr/bin/env python
 class C:
     d = 6
+    e: int
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.a = 0
         self.b = 1
 

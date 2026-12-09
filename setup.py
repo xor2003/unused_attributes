@@ -12,7 +12,7 @@ from setuptools.command.egg_info import egg_info
 
 
 class BuildEggInfo(egg_info):
-    def finalize_options(self):
+    def finalize_options(self) -> None:
         # Keep build metadata off the source checkout's import path. Respect
         # the output directory supplied by PEP 517 metadata and sdist builds.
         if self.egg_base is None:
@@ -29,7 +29,7 @@ except ImportError:
 else:
     ext_modules = cythonize(
         ["unused_attributes/_hot.py"],
-        compiler_directives={"language_level": "3"},
+        compiler_directives={"language_level": "3", "annotation_typing": False},
     )
 
 setup(ext_modules=ext_modules, cmdclass={"egg_info": BuildEggInfo})
