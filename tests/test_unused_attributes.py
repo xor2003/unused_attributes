@@ -1,3 +1,4 @@
+"""Exercise the command-line analyzer and pytest integration with isolated programs."""
 import json
 import os
 import subprocess
@@ -12,6 +13,7 @@ PKG = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def run_tool(script_dir: Path, script: str="prog.py", *extra: str) -> subprocess.CompletedProcess[str]:
+    """Run the CLI in the fixture directory with this checkout on the import path."""
     env = dict(os.environ)
     env["PYTHONPATH"] = PKG + os.pathsep + env.get("PYTHONPATH", "")
     proc = subprocess.run(
@@ -22,16 +24,19 @@ def run_tool(script_dir: Path, script: str="prog.py", *extra: str) -> subprocess
 
 
 def write(tmp_path: Path, name: str, source: str) -> Path:
-    p = tmp_path / name
-    p.write_text(textwrap.dedent(source))
-    return p
+    """Create a dedented test program and return its path."""
+    path = tmp_path / name
+    path.write_text(textwrap.dedent(source))
+    return path
 
 
 def warnings_of(proc: subprocess.CompletedProcess[str]) -> list[str]:
+    """Extract unused-attribute diagnostics from subprocess output."""
     return [l for l in proc.stdout.splitlines() if "V101" in l]
 
 
 def test_basic(tmp_path: Path) -> None:
+    """Check that initialized but unread fields produce a diagnostic."""
     write(tmp_path, "prog.py", """\
         class C:
             def __init__(self):
@@ -48,6 +53,7 @@ def test_basic(tmp_path: Path) -> None:
 
 
 def test_external_write_and_getattr(tmp_path: Path) -> None:
+    """Track external assignments while recognizing a read through getattr."""
     write(tmp_path, "prog.py", """\
         class C:
             def __init__(self):
@@ -63,6 +69,7 @@ def test_external_write_and_getattr(tmp_path: Path) -> None:
 
 
 def test_subclass_aggregation(tmp_path: Path) -> None:
+    """Merge inherited field evidence between base and subclass instances."""
     write(tmp_path, "prog.py", """\
         class A:
             def __init__(self):
@@ -89,6 +96,7 @@ def test_subclass_aggregation(tmp_path: Path) -> None:
 
 
 def test_static_and_classmethod(tmp_path: Path) -> None:
+    """Keep writes in uncalled constructors unreported after class and static calls."""
     write(tmp_path, "prog.py", """\
         class Sm:
             def __init__(self):
@@ -112,6 +120,7 @@ def test_static_and_classmethod(tmp_path: Path) -> None:
 
 
 def test_imported_module(tmp_path: Path) -> None:
+    """Instrument candidate classes from imported modules."""
     write(tmp_path, "helper.py", """\
         class H:
             def __init__(self):
@@ -131,6 +140,7 @@ def test_imported_module(tmp_path: Path) -> None:
 
 
 def test_dict_introspection_suppresses(tmp_path: Path) -> None:
+    """Avoid unused warnings when runtime inspection reads an object's dictionary."""
     write(tmp_path, "prog.py", """\
         class C:
             def __init__(self):
@@ -147,6 +157,7 @@ def test_dict_introspection_suppresses(tmp_path: Path) -> None:
 
 
 def test_main_guard_and_script_args(tmp_path: Path) -> None:
+    """Preserve the script's main guard and command-line arguments."""
     write(tmp_path, "prog.py", """\
         import sys
         class C:
@@ -162,6 +173,7 @@ def test_main_guard_and_script_args(tmp_path: Path) -> None:
 
 
 def test_never_instantiated_not_reported(tmp_path: Path) -> None:
+    """Keep fields on uninstantiated classes out of the warning report."""
     write(tmp_path, "prog.py", """\
         class N:
             def __init__(self):
@@ -174,6 +186,7 @@ def test_never_instantiated_not_reported(tmp_path: Path) -> None:
 
 
 def test_local_class(tmp_path: Path) -> None:
+    """Instrument instances of classes created inside functions."""
     write(tmp_path, "prog.py", """\
         def make():
             class L:
@@ -192,6 +205,7 @@ def test_local_class(tmp_path: Path) -> None:
 
 
 def run_pytest(script_dir: Path, *extra: str) -> subprocess.CompletedProcess[str]:
+    """Run pytest with this checkout's plugin and the fixture directory as its root."""
     env = dict(os.environ)
     env["PYTHONPATH"] = PKG + os.pathsep + env.get("PYTHONPATH", "")
     return subprocess.run(
@@ -203,6 +217,7 @@ def run_pytest(script_dir: Path, *extra: str) -> subprocess.CompletedProcess[str
 
 
 def test_pytest_plugin(tmp_path: Path) -> None:
+    """Show unused attributes in pytest's terminal summary."""
     write(tmp_path, "app.py", """\
         class A:
             def __init__(self):
@@ -225,6 +240,7 @@ def test_pytest_plugin(tmp_path: Path) -> None:
 
 
 def test_pytest_plugin_fail_flag(tmp_path: Path) -> None:
+    """Return a failing pytest status when strict mode finds an unused attribute."""
     write(tmp_path, "app.py", """\
         class A:
             def __init__(self):
@@ -241,6 +257,7 @@ def test_pytest_plugin_fail_flag(tmp_path: Path) -> None:
 
 
 def test_pytest_plugin_off_by_default(tmp_path: Path) -> None:
+    """Keep the pytest plugin inert unless explicitly enabled."""
     write(tmp_path, "app.py", """\
         class A:
             def __init__(self):
@@ -253,6 +270,7 @@ def test_pytest_plugin_off_by_default(tmp_path: Path) -> None:
 
 
 def test_slots_and_dataclass(tmp_path: Path) -> None:
+    """Track slotted attributes and recognize dataclass serialization reads."""
     write(tmp_path, "prog.py", """\
         from dataclasses import dataclass, asdict
 
@@ -279,6 +297,7 @@ def test_slots_and_dataclass(tmp_path: Path) -> None:
     assert "'a'" in out[0] and "class S" in out[0]
 
 def test_write_evidence_and_indirect_access(tmp_path: Path) -> None:
+    """Distinguish observed writes, unread fields, and indirect access."""
     script = write(tmp_path, "prog.py", """\
         import pickle
         from dataclasses import dataclass
@@ -310,6 +329,7 @@ def test_write_evidence_and_indirect_access(tmp_path: Path) -> None:
 
 
 def test_xdist_merges_field_evidence(tmp_path: Path) -> None:
+    """Merge cross-worker reads before reporting a field as unused."""
     pytest.importorskip("xdist")
     write(tmp_path, "app.py", """\
         class A:
@@ -338,6 +358,7 @@ def test_xdist_merges_field_evidence(tmp_path: Path) -> None:
 
 
 def test_local_factory_repeated_and_failed_access(tmp_path: Path) -> None:
+    """Handle repeated local class creation and failed attribute assignments."""
     write(tmp_path, "prog.py", """\
         def make():
             class Local:
@@ -362,6 +383,7 @@ def test_local_factory_repeated_and_failed_access(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("parallel", [False, True])
 def test_ignore_framework_fields(tmp_path: Path, parallel: bool) -> None:
+    """Apply framework field suppressions in serial and distributed pytest runs."""
     if parallel:
         pytest.importorskip("xdist")
     write(tmp_path, "app.py", """\
@@ -398,6 +420,7 @@ def test_ignore_framework_fields(tmp_path: Path, parallel: bool) -> None:
 
 
 def test_script_ignore(tmp_path: Path) -> None:
+    """Honor suppression comments in CLI script mode."""
     script = write(tmp_path, "prog.py", """\
         class Model:
             def __init__(self):
@@ -412,6 +435,7 @@ def test_script_ignore(tmp_path: Path) -> None:
 
 
 def test_exclude_module_keeps_external_reads(tmp_path: Path) -> None:
+    """Preserve read evidence when a source module is excluded from instrumentation."""
     pkg = tmp_path / "generated"
     pkg.mkdir()
     write(pkg, "__init__.py", "")
@@ -450,6 +474,7 @@ def test_exclude_module_keeps_external_reads(tmp_path: Path) -> None:
 
 
 def test_static_cache_uses_content_and_recovers_from_corruption(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Invalidate the source cache on content changes and recover from invalid JSON."""
     from unused_attributes import _static
 
     path = write(tmp_path, "app.py", "class A:\n    value = 1\n")
@@ -458,6 +483,7 @@ def test_static_cache_uses_content_and_recovers_from_corruption(tmp_path: Path, 
     original = _static.analyze(root, cache_dir=cache)
     with monkeypatch.context() as patch:
         def unexpected_parse(*args: object, **kwargs: object) -> Never:
+            """Fail if the scanner parses a file with valid cached data."""
             pytest.fail("cached source was parsed again")
         patch.setattr(_static.ast, "parse", unexpected_parse)
         assert _static.analyze(root, cache_dir=cache) == original
@@ -471,6 +497,7 @@ def test_static_cache_uses_content_and_recovers_from_corruption(tmp_path: Path, 
     assert _static.analyze(root, cache_dir=cache) == refreshed
 
 def test_pytest_module_regex(tmp_path: Path) -> None:
+    """Filter test modules by regex and report invalid patterns as usage errors."""
     write(tmp_path, "test_example.py", """\
         class TestState:
             __test__ = False
@@ -491,6 +518,7 @@ def test_pytest_module_regex(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("slots", [False, True])
 def test_frozen_dataclass_initialized_fields(tmp_path: Path, slots: bool) -> None:
+    """Track stored fields while preserving regular and slotted dataclass freezing."""
     write(tmp_path, "prog.py", f"""\
         from __future__ import annotations
         from dataclasses import dataclass, field, FrozenInstanceError, InitVar
@@ -519,6 +547,7 @@ def test_frozen_dataclass_initialized_fields(tmp_path: Path, slots: bool) -> Non
 
 
 def test_distinct_classes_with_same_method_qualname(tmp_path: Path) -> None:
+    """Resolve same-named methods using their source module."""
     for module in ("first", "second"):
         write(tmp_path, f"{module}.py", """\
             class Item:
@@ -547,6 +576,7 @@ def test_distinct_classes_with_same_method_qualname(tmp_path: Path) -> None:
 
 
 def test_xdist_crash_preserves_partial_evidence(tmp_path: Path) -> None:
+    """Preserve provisional evidence from surviving workers after a runtime crash."""
     pytest.importorskip("xdist")
     write(tmp_path, "app.py", """\
         class Item:
@@ -582,6 +612,7 @@ def test_xdist_crash_preserves_partial_evidence(tmp_path: Path) -> None:
 
 
 def test_xdist_collection_crash_fails_incomplete_check(tmp_path: Path) -> None:
+    """Fail strict mode when a worker crashes during test collection."""
     pytest.importorskip("xdist")
     write(tmp_path, "test_app.py", """\
         import os
@@ -599,6 +630,7 @@ def test_xdist_collection_crash_fails_incomplete_check(tmp_path: Path) -> None:
     assert "INTERNALERROR" not in proc.stdout + proc.stderr
 
 def test_excluded_test_class_write_does_not_fail_scan(tmp_path: Path) -> None:
+    """Ignore test-only class bindings created from an excluded module."""
     write(tmp_path, "app.py", """\
         class Registry:
             def __init__(self):
@@ -620,6 +652,7 @@ def test_excluded_test_class_write_does_not_fail_scan(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("shebang", ["#!/usr/bin/python3", "#!/usr/bin/env -S python3 -u"])
 def test_classmethod_writes_in_extensionless_script(tmp_path: Path, shebang: str) -> None:
+    """Track classmethod writes in scripts discovered through their shebang."""
     write(tmp_path, "runner", shebang + "\n" + textwrap.dedent("""\
         class Registry:
             @classmethod
@@ -645,6 +678,7 @@ def test_classmethod_writes_in_extensionless_script(tmp_path: Path, shebang: str
 
 
 def test_classmethod_write_evidence_survives_delete_and_caches(tmp_path: Path) -> None:
+    """Confirm successful classmethod writes through caches and after later deletion."""
     write(tmp_path, "prog.py", """\
         import asyncio
         import builtins
@@ -696,6 +730,7 @@ def test_classmethod_write_evidence_survives_delete_and_caches(tmp_path: Path) -
 
 
 def test_noqa_on_later_assignment_propagates_only_that_attribute(tmp_path: Path) -> None:
+    """Propagate a later suppression without hiding unrelated attributes."""
     write(tmp_path, "prog.py", """\
         class Item:
             def __init__(self):
@@ -711,6 +746,7 @@ def test_noqa_on_later_assignment_propagates_only_that_attribute(tmp_path: Path)
 
 
 def test_unfrozen_initvar_default_is_not_an_attribute_write(tmp_path: Path) -> None:
+    """Exclude initialization-only arguments of unfrozen dataclasses."""
     write(tmp_path, "prog.py", """\
         from __future__ import annotations
         from dataclasses import InitVar, dataclass
@@ -732,6 +768,7 @@ def test_unfrozen_initvar_default_is_not_an_attribute_write(tmp_path: Path) -> N
 
 
 def test_identical_classmethod_code_in_different_modules(tmp_path: Path) -> None:
+    """Separate bytecode-identical classmethods by their code object and source."""
     for module in ("first", "second"):
         write(tmp_path, f"{module}.py", """\
             class Item:
@@ -755,6 +792,7 @@ def test_identical_classmethod_code_in_different_modules(tmp_path: Path) -> None
 
 
 def test_warm_cache_preserves_assignment_suppressions_and_excluded_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Restore cached suppressions and read evidence without parsing again."""
     from unused_attributes import _static
 
     write(tmp_path, "app.py", """\
@@ -771,6 +809,7 @@ def test_warm_cache_preserves_assignment_suppressions_and_excluded_reads(tmp_pat
     cold = _static.analyze(str(tmp_path), cache_dir=cache, exclude_modules=excluded)
 
     def unexpected_parse(*args: object, **kwargs: object) -> Never:
+        """Fail if the scanner parses a file with valid cached data."""
         pytest.fail("cached source was parsed again")
     monkeypatch.setattr(_static.ast, "parse", unexpected_parse)
     warm = _static.analyze(str(tmp_path), cache_dir=cache, exclude_modules=excluded)

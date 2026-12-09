@@ -46,6 +46,7 @@ def install(cls: type, counts: dict[str, int], sites: dict[str, tuple[str, int, 
     unread.update(INDIRECT_NAMES)
 
     def __getattribute__(self: object, name: str, _unread: set[str]=unread, _orig: Callable[..., object]=orig_get) -> object:
+        """Delegate attribute access and record the first relevant successful read."""
         value = _orig(self, name)
         if name in _unread:
             reads.add(name)
@@ -55,6 +56,7 @@ def install(cls: type, counts: dict[str, int], sites: dict[str, tuple[str, int, 
     def __setattr__(self: object, name: str, value: object,
                     _counts: dict[str, int]=counts, _sites: dict[str, tuple[str, int, str, str]]=sites, _orig: Callable[..., object]=orig_set,
                     _owner: str=owner, _me: str=__file__, _root: str=root) -> object:
+        """Delegate assignment and record the first successful write and its source."""
         result = _orig(self, name, value)
         if name in writes:
             return result

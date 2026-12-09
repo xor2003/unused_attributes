@@ -12,9 +12,11 @@ from setuptools.command.egg_info import egg_info
 
 
 class BuildEggInfo(egg_info):
+    """Keep distribution metadata outside the source import path."""
     def finalize_options(self) -> None:
         # Keep build metadata off the source checkout's import path. Respect
         # the output directory supplied by PEP 517 metadata and sdist builds.
+        """Select a build directory when the caller leaves the metadata path unset."""
         if self.egg_base is None:
             self.egg_base = "build"
             Path(self.egg_base).mkdir(exist_ok=True)

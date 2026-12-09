@@ -44,6 +44,7 @@ def _mangle(class_name: str, attr: str) -> str:
 
 @dataclass
 class AttrSite:
+    """Describe the source location and assignment kind for an attribute."""
     file: str
     line: int
     display: str          # attribute name as written in the source
@@ -53,6 +54,7 @@ class AttrSite:
 
 @dataclass
 class ClassInfo:
+    """Collect the static facts used to instrument one class definition."""
     module: str
     qualname: str
     file: str
@@ -67,11 +69,13 @@ class ClassInfo:
 
     @property
     def key(self) -> tuple[str, str]:
+        """Return the module and qualified name of this class definition."""
         return (self.module, self.qualname)
 
 
 @dataclass
 class Analysis:
+    """Store the candidate classes, reads, and exclusions for a source tree."""
     root: str = ""
     classes: dict[str, dict[str, ClassInfo]] = field(default_factory=dict)
     global_attr_reads: set[str] = field(default_factory=set)
@@ -96,7 +100,9 @@ FileFacts = tuple[dict[str, ClassInfo], set[str], set[int], set[tuple[int, str]]
 
 
 class _Visitor(ast.NodeVisitor):
+    """Collect attribute facts while tracking lexical class and function scopes."""
     def __init__(self, module: str, filename: str) -> None:
+        """Initialize the visitor at the source module's outermost scope."""
         self.module = module
         self.filename = filename
         # scope stack entries: dict(kind='module'|'class'|'func', name=..., ...)
@@ -110,10 +116,12 @@ class _Visitor(ast.NodeVisitor):
     # ---- scope helpers -------------------------------------------------
 
     def _scope(self) -> dict[str, Any]:
+        """Return the current lexical scope."""
         return self.stack[-1]
 
     def _push(self, kind: str, name: str, *,
               is_method: bool = False, first_arg: str | None = None) -> str:
+        """Enter a scope and compute its runtime-style qualified name."""
         if self.stack[-1]["kind"] == "func":
             self.qual_parts.append("<locals>")
         self.qual_parts.append(name)
@@ -131,12 +139,14 @@ class _Visitor(ast.NodeVisitor):
         return qualname
 
     def _pop(self) -> None:
+        """Leave the current scope and remove its qualified-name components."""
         self.stack.pop()
         self.qual_parts.pop()
         if self.qual_parts and self.qual_parts[-1] == "<locals>":
             self.qual_parts.pop()
 
     def _enclosing_class(self) -> str | None:
+        """Find the nearest class scope for a method receiver."""
         for scope in reversed(self.stack):
             if scope["kind"] == "class":
                 return scope["qualname"]
@@ -147,12 +157,14 @@ class _Visitor(ast.NodeVisitor):
         return self._scope()["self_name"], self._scope()["self_owner"]
 
     def _class_info(self, qualname: str) -> ClassInfo:
+        """Retrieve the facts collected for the given class."""
         return self.classes[qualname]
 
     # ---- attribute recording -------------------------------------------
 
     def _record_write(self, qualname: str, attr: str, node: ast.expr | ast.AnnAssign, class_level: bool, *,
                       classmethod_write: bool = False, literal: bool = False) -> None:
+        """Store a write site and remember its line for inline suppression."""
         info = self._class_info(qualname)
         mangled = attr if literal else _mangle(info.qualname.rsplit(".", 1)[-1], attr)
         info.write_lines.setdefault(mangled, set()).add(node.lineno)
@@ -163,19 +175,23 @@ class _Visitor(ast.NodeVisitor):
             mangled, AttrSite(self.filename, node.lineno, attr, class_level, classmethod_write))
 
     def _record_read(self, qualname: str, attr: str) -> None:
+        """Record a source-level read against its owning class."""
         info = self._class_info(qualname)
         self.statically_read_add(info, attr)
 
     @staticmethod
     def statically_read_add(info: ClassInfo, attr: str) -> None:
+        """Record a read using the runtime spelling of private attribute names."""
         mangled = _mangle(info.qualname.rsplit(".", 1)[-1], attr)
         info.statically_read.add(mangled)
 
     def _is_self_name(self, node: ast.AST, self_name: str | None) -> bool:
+        """Check whether a node refers directly to the current method receiver."""
         return (self_name is not None
                 and isinstance(node, ast.Name) and node.id == self_name)
 
     def _const_str(self, node: ast.AST) -> str | None:
+        """Extract a literal string from an AST node when available."""
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             return node.value
         return None
@@ -183,6 +199,7 @@ class _Visitor(ast.NodeVisitor):
     # ---- visitors -------------------------------------------------------
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        """Visit a class with a fresh scope and detect dataclass declarations."""
         for expr in node.decorator_list + node.bases:
             self.visit(expr)
         for kw in node.keywords:
@@ -198,6 +215,7 @@ class _Visitor(ast.NodeVisitor):
         self._pop()
 
     def _decorator_names(self, node: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+        """Collect the simple names of decorators relevant to scope and field detection."""
         names = set()
         for dec in getattr(node, "decorator_list", []):
             target = dec.func if isinstance(dec, ast.Call) else dec
@@ -208,17 +226,21 @@ class _Visitor(ast.NodeVisitor):
         return names
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        """Visit a synchronous function with its own receiver scope."""
         self._visit_function(node)
 
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        """Visit an asynchronous function with its own receiver scope."""
         self._visit_function(node)
 
     def visit_Lambda(self, node: ast.Lambda) -> None:
+        """Visit a lambda without treating its parameters as method receivers."""
         self._push("func", "<lambda>")
         self.visit(node.body)
         self._pop()
 
     def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        """Associate the body with its class and receiver when applicable."""
         decs = self._decorator_names(node)
         is_method = self.stack[-1]["kind"] == "class" and "staticmethod" not in decs
         first_arg = None
@@ -243,6 +265,7 @@ class _Visitor(ast.NodeVisitor):
         self._pop()
 
     def visit_ListComp(self, node: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp) -> None:
+        """Visit a comprehension without counting its target as a class binding."""
         self.comp_depth += 1
         self.generic_visit(node)
         self.comp_depth -= 1
@@ -252,6 +275,7 @@ class _Visitor(ast.NodeVisitor):
     visit_GeneratorExp = visit_ListComp
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
+        """Record attribute reads and assignments that can be attributed to a class."""
         self_name, owner = self._self()
         if isinstance(node.ctx, ast.Load):
             self.global_reads.add(node.attr)
@@ -269,6 +293,7 @@ class _Visitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def _record_attr_load(self, owner: str, self_name: str | None, node: ast.Attribute) -> None:
+        """Recognize receiver, super, and class attribute reads."""
         base = node.value
         if self._is_self_name(base, self_name):
             if node.attr == "__dict__":
@@ -287,6 +312,7 @@ class _Visitor(ast.NodeVisitor):
 
     def visit_Name(self, node: ast.Name) -> None:
         # class-body assignment:  class C: x = 1   ->  class attribute
+        """Record names read or bound directly in a class body."""
         if (self._scope()["kind"] == "class" and self.comp_depth == 0):
             qualname = self._scope()["qualname"]
             if isinstance(node.ctx, ast.Store):
@@ -298,6 +324,7 @@ class _Visitor(ast.NodeVisitor):
 
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
         # "self.x += 1" both reads and writes x
+        """Count augmented assignment as a read as well as a write."""
         self_name, owner = self._self()
         if (owner is not None and isinstance(node.target, ast.Attribute)
                 and self._is_self_name(node.target.value, self_name)):
@@ -307,6 +334,7 @@ class _Visitor(ast.NodeVisitor):
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         # class-body "x: int" -- a real write for dataclasses/annotated
         # assignments with a value, a bare annotation otherwise
+        """Distinguish annotated bindings and dataclass fields from bare annotations."""
         if (self._scope()["kind"] == "class"
                 and self.comp_depth == 0
                 and isinstance(node.target, ast.Name)):
@@ -321,6 +349,7 @@ class _Visitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def _record_builtin_access(self, owner: str, function: str, node: ast.Call) -> None:
+        """Record literal attribute names passed to supported builtins."""
         if len(node.args) < 2:
             return
         name = self._const_str(node.args[1])
@@ -334,6 +363,7 @@ class _Visitor(ast.NodeVisitor):
                                classmethod_write=class_level, literal=True)
 
     def visit_Call(self, node: ast.Call) -> None:
+        """Recognize explicit attribute builtins and bulk object inspection."""
         self_name, owner = self._self()
         if owner is not None and node.args and self._is_self_name(node.args[0], self_name):
             func = node.func
@@ -354,13 +384,14 @@ class _Visitor(ast.NodeVisitor):
 
 
 def _module_name(path: str, root: str) -> str:
+    """Derive the module name used for exclusions and candidate matching."""
     rel = os.path.relpath(path, root)
     parts = rel.split(os.sep)
     if parts[-1] == "__init__.py":
         parts = parts[:-1]
     elif parts[-1].endswith(".py"):
         parts[-1] = parts[-1][:-3]
-    return ".".join(p for p in parts if p and p != ".")
+    return ".".join(part for part in parts if part and part != ".")
 
 
 _PYTHON_SHEBANG = re.compile(
@@ -371,6 +402,7 @@ _PYTHON_SHEBANG = re.compile(
 
 
 def _has_python_shebang(path: str) -> bool:
+    """Recognize Python interpreters in an extensionless file's first line."""
     try:
         with open(path, "rb") as stream:
             return bool(_PYTHON_SHEBANG.match(stream.readline(256)))
@@ -379,12 +411,13 @@ def _has_python_shebang(path: str) -> bool:
 
 
 def iter_python_files(root: str) -> Iterator[str]:
+    """Yield Python sources in the requested file or directory tree."""
     if os.path.isfile(root):
         yield os.path.abspath(root)
         return
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS
-                       and not d.startswith(".")]
+        dirnames[:] = [directory for directory in dirnames if directory not in _SKIP_DIRS
+                       and not directory.startswith(".")]
         for name in filenames:
             path = os.path.join(dirpath, name)
             if name.endswith(".py") or (not os.path.splitext(name)[1]
@@ -394,6 +427,7 @@ def iter_python_files(root: str) -> Iterator[str]:
 
 
 def _restore(rows: list[CacheRow], module: str, path: str) -> dict[str, ClassInfo]:
+    """Rebuild class metadata from the JSON cache representation."""
     classes = {}
     for name, line, writes, reads, methods, bulk, dataclass_type, class_writes in rows:
         sites = {key: AttrSite(path, lineno, display, level, classmethod_write)
@@ -408,6 +442,7 @@ def _restore(rows: list[CacheRow], module: str, path: str) -> dict[str, ClassInf
 
 
 def _save(cache_file: Path, digest: str, classes: dict[str, ClassInfo], reads: set[str], suppressed: set[int], attributes: set[tuple[int, str]]) -> None:
+    """Atomically store the reusable static facts for one source file."""
     rows = []
     for info in classes.values():
         writes = [[key, site.line, site.display, site.class_level, site.classmethod_write]
@@ -427,6 +462,7 @@ def _save(cache_file: Path, digest: str, classes: dict[str, ClassInfo], reads: s
 
 
 def _suppresses_warning(comment: str) -> bool:
+    """Recognize an inline blanket suppression or a supported diagnostic code."""
     match = re.match(r"#\s*noqa\b(.*)", comment, re.IGNORECASE)
     if match is None:
         return False
@@ -438,6 +474,7 @@ def _suppresses_warning(comment: str) -> bool:
 
 
 def _scan_source(source: bytes, path: str, module: str, reads_only: bool) -> FileFacts:
+    """Parse source bytes and collect facts required by the scan mode."""
     tree = ast.parse(source.decode("utf-8"), filename=path)
     suppressed = set()
     attributes = set()
@@ -464,6 +501,7 @@ def _scan_source(source: bytes, path: str, module: str, reads_only: bool) -> Fil
 
 
 def _file_facts(path: str, module: str, cache_dir: Path | None, reads_only: bool=False) -> FileFacts:
+    """Reuse cached facts when the filename, scan mode, and content match."""
     source = Path(path).read_bytes()
     if cache_dir is not None:
         key = hashlib.sha256(os.fsencode(path) + bytes([reads_only])).hexdigest()
@@ -487,6 +525,7 @@ def _file_facts(path: str, module: str, cache_dir: Path | None, reads_only: bool
 
 def prepare_cache(directory: Path) -> Path:
     # Rule changes and Python AST changes invalidate all cached file facts.
+    """Create a cache directory keyed by Python and analyzer implementation."""
     version = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]
     directory = directory / f"{sys.implementation.cache_tag}-{version}"
     directory.mkdir(parents=True, exist_ok=True)
@@ -494,6 +533,7 @@ def prepare_cache(directory: Path) -> Path:
 
 
 def analyze_file(path: str, module: str, analysis: Analysis, cache_dir: Path | None=None) -> None:
+    """Merge one source file's findings and suppressions into the tree analysis."""
     classes, reads, suppressed, attributes = _file_facts(path, module, cache_dir)
     analysis.suppressed_sites.update((path, line) for line in suppressed)
     analysis.suppressed_attributes.update((path, line, name) for line, name in attributes)

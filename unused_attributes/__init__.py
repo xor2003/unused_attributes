@@ -24,6 +24,7 @@ __all__ = ["Tracker", "analyze", "main"]
 
 
 def main(argv: Sequence[str] | None=None) -> None:
+    """Parse CLI options and run the target script under the tracker."""
     parser = argparse.ArgumentParser(
         prog="unused_attributes",
         description="Find class attributes that are assigned but never read "
