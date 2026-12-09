@@ -11,7 +11,6 @@ Attribute wrappers continue to collect evidence on instrumented classes.
 from __future__ import annotations
 
 import atexit
-import dis
 import importlib.abc
 import inspect
 import os
@@ -27,10 +26,8 @@ from dataclasses import (
 )
 from functools import wraps
 from importlib.machinery import ModuleSpec
-from itertools import pairwise
 from types import (
     CodeType,
-    FrameType,
     FunctionType,
     MemberDescriptorType,
     MethodType,
@@ -38,11 +35,11 @@ from types import (
 )
 
 from . import _hot
-from ._static import Analysis, ClassInfo, ClassWrite
+from ._class_writes import ClassWriteMonitor
+from ._static import Analysis, ClassInfo
 
 Site = tuple[str, int, str, str]
 ClassKey = tuple[str, str]
-InstructionSite = tuple[int, str, bool]
 
 _CLASS_BOUND = 8
 _CLASSMETHOD_SITE = 16
@@ -60,6 +57,7 @@ def _norm_display(name: str) -> str:
 
 @dataclass
 class _Record:
+    """Store the access evidence collected for one instrumented class."""
     cls: type
     counts: dict[str, int]
     sites: dict[str, Site]
@@ -80,12 +78,14 @@ class Report:
     notes: list[str] = field(default_factory=list)
 
     def observe(self, site: Site, flags: int, target: str="") -> None:
+        """Merge read and write flags for a source site and optional receiver class."""
         filename, line, name, owner = site
         key = (filename, line, _norm_display(name), target)
         previous_owner, previous_flags = self.evidence.get(key, (owner, 0))
         self.evidence[key] = (previous_owner, previous_flags | flags)
 
     def render(self) -> None:
+        """Format the accumulated evidence into sorted diagnostics and notes."""
         self.lines.clear()
         self.notes = []
         for (filename, line, name, _), (owner, flags) in sorted(self.evidence.items()):
@@ -101,6 +101,7 @@ class Report:
 
 
 def _track_frozen_init(cls: type, counts: dict[str, int], writes: set[str]) -> None:
+    """Exclude InitVars and observe frozen fields initialized outside setattr."""
     params = getattr(cls, "__dataclass_params__", None)
     if params is None or not is_dataclass(cls):
         return
@@ -124,6 +125,7 @@ def _track_frozen_init(cls: type, counts: dict[str, int], writes: set[str]) -> N
 
     @wraps(original)
     def __init__(self: object, *args: object, **kwargs: object) -> None:
+        """Run the original initializer and inspect the fields it populated."""
         original(self, *args, **kwargs)
         try:
             namespace = object.__getattribute__(self, "__dict__")
@@ -144,9 +146,11 @@ class _CandidateFinder(importlib.abc.MetaPathFinder):
     """Import hook: patch candidate classes right after their module loads."""
 
     def __init__(self, tracker: Tracker) -> None:
+        """Bind the import hook to the active tracker."""
         self.tracker = tracker
 
     def find_spec(self, fullname: str, path: Sequence[str] | None=None, target: ModuleType | None=None) -> ModuleSpec | None:
+        """Delegate module discovery and arrange to patch candidates after loading."""
         if fullname not in self.tracker._by_module:
             return None
         spec = None
@@ -164,10 +168,11 @@ class _CandidateFinder(importlib.abc.MetaPathFinder):
                 break
         if spec is None or spec.loader is None:
             return spec
-        orig_exec = spec.loader.exec_module
+        original_execute = spec.loader.exec_module
 
-        def exec_module(module: ModuleType, _orig: Callable[[ModuleType], None]=orig_exec, _name: str=fullname) -> None:
-            _orig(module)
+        def exec_module(module: ModuleType, _execute: Callable[[ModuleType], None]=original_execute, _name: str=fullname) -> None:
+            """Execute the original loader before instrumenting its candidate classes."""
+            _execute(module)
             self.tracker.patch_module(_name, module)
 
         try:
@@ -178,8 +183,10 @@ class _CandidateFinder(importlib.abc.MetaPathFinder):
 
 
 class Tracker:
+    """Coordinate candidate discovery, class instrumentation, and reporting for one run."""
     def __init__(self, analysis: Analysis, script_module: str = "__main__",
                  verbose: bool = False) -> None:
+        """Index analyzed classes and initialize per-run monitoring state."""
         self._excluded_files = analysis.excluded_files
         self._suppressed_sites = analysis.suppressed_sites
         self._suppressed_attributes = analysis.suppressed_attributes
@@ -210,20 +217,12 @@ class Tracker:
             if key[0] != "__main__":
                 self._by_module.setdefault(key[0], []).append(key)
         self._definitions = dict(self.pending)
-        self._has_local_classes = any("<locals>" in q.split(".") for _, q in self.pending)
+        self._has_local_classes = any("<locals>" in qualified_name.split(".") for _, qualified_name in self.pending)
         self._method_owners: dict[str, dict[str, tuple[str, str]]] = {}
         for key, info in self.pending.items():
-            for mq in info.method_qualnames:
-                self._method_owners.setdefault(mq, {})[os.path.abspath(info.file)] = key
-        self._writers = {
-            (info.file, method): (info, writes)
-            for info in self._definitions.values()
-            for method, writes in info.class_writes.items()
-        }
-        self._writer_names = {method for _, method in self._writers}
-        self._writer_code: dict[int, tuple[CodeType, ClassInfo, dict[int, InstructionSite], set[int]]] = {}
-        self._pending_writes: dict[FrameType, tuple[int, type, ClassInfo, str]] = {}
-        self._class_writes: dict[tuple, tuple[ClassInfo, str]] = {}
+            for method_qualname in info.method_qualnames:
+                self._method_owners.setdefault(method_qualname, {})[os.path.abspath(info.file)] = key
+        self._class_write_monitor = ClassWriteMonitor(self._definitions.values())
         # A record identifies each instrumented class. None marks an attempted patch.
         self._state: weakref.WeakKeyDictionary[type, _Record | None] = weakref.WeakKeyDictionary()
         # Most calls involve the same few unrelated types. A bounded set avoids
@@ -239,9 +238,10 @@ class Tracker:
     # ---- class matching -------------------------------------------------
 
     @staticmethod
-    def _key(klass: type) -> tuple[str, str]:
-        return (getattr(klass, "__module__", "") or "",
-                getattr(klass, "__qualname__", "") or "")
+    def _key(runtime_class: type) -> tuple[str, str]:
+        """Return the runtime module and qualified name used to look up a class."""
+        return (getattr(runtime_class, "__module__", "") or "",
+                getattr(runtime_class, "__qualname__", "") or "")
 
     def _info_for(self, cls: type, *, pending_only: bool=True) -> tuple[ClassKey | None, ClassInfo | None]:
         """(matched pending key, ClassInfo) for cls, or (None, None)."""
@@ -256,6 +256,7 @@ class Tracker:
         return None, None
 
     def _mro_has_pending(self, cls: type) -> bool:
+        """Return whether a base class is still pending instrumentation."""
         try:
             mro = cls.__mro__
         except AttributeError:
@@ -271,47 +272,49 @@ class Tracker:
         module = sys.modules.get(key[0])
         if module is None:
             return None
-        obj = module
+        resolved = module
         for part in key[1].split("."):
             if part == "<locals>":
                 return None
-            obj = getattr(obj, part, None)
-            if obj is None:
+            resolved = getattr(resolved, part, None)
+            if resolved is None:
                 return None
-        return obj if isinstance(obj, type) else None
+        return resolved if isinstance(resolved, type) else None
 
     # ---- patching --------------------------------------------------------
 
-    def _seed(self, cls: type) -> tuple[dict[str, int], dict[str, Site]]:
+    def _seed_attribute_evidence(self, cls: type) -> tuple[dict[str, int], dict[str, Site]]:
         """counts/sites dicts for cls, merged from pending MRO classes."""
         counts: dict[str, int] = {}
         sites: dict[str, Site] = {}
         for base in reversed(getattr(cls, "__mro__", (cls,))):
-            _, bi = self._info_for(base, pending_only=False)
-            if bi is not None:
-                for name, site in bi.written.items():
-                    counts[name] = _hot.READ if name in bi.statically_read else 0
-                    if bi.bulk_introspected:
+            _, base_info = self._info_for(base, pending_only=False)
+            if base_info is not None:
+                for name, site in base_info.written.items():
+                    counts[name] = _hot.READ if name in base_info.statically_read else 0
+                    if base_info.bulk_introspected:
                         counts[name] |= _hot.INDIRECT
                     if site.classmethod_write:
                         counts[name] |= _CLASSMETHOD_SITE
                     if site.class_level and not site.classmethod_write and name in vars(base):
                         counts[name] |= _CLASS_BOUND
                     sites[name] = (site.file, site.line, site.display,
-                                   bi.qualname)
+                                   base_info.qualname)
         return counts, sites
 
     def _pop_key(self, matched_key: ClassKey) -> None:
+        """Retire a candidate and its script alias after a patch attempt."""
         self.pending.pop(matched_key, None)
-        twin = self._twin.get(matched_key)
-        if twin is not None:
-            self.pending.pop(twin, None)
-        if not self.pending and not self._has_local_classes and not self._writers:
+        alias_key = self._twin.get(matched_key)
+        if alias_key is not None:
+            self.pending.pop(alias_key, None)
+        if not self.pending and not self._has_local_classes and not self._class_write_monitor.has_candidates:
             self._disable()
 
     def _patch(self, cls: type, instantiated: bool) -> _Record | None:
+        """Install access wrappers and register the resulting evidence record."""
         matched_key, _ = self._info_for(cls)
-        counts, sites = self._seed(cls)
+        counts, sites = self._seed_attribute_evidence(cls)
         owner = getattr(cls, "__qualname__", getattr(cls, "__name__", "?"))
         reads: set[str] = set()
         writes: set[str] = set()
@@ -321,15 +324,16 @@ class Tracker:
                 self._pop_key(matched_key)
             return None
         _track_frozen_init(cls, counts, writes)
-        rec = _Record(cls=cls, counts=counts, sites=sites, reads=reads, writes=writes,
+        record = _Record(cls=cls, counts=counts, sites=sites, reads=reads, writes=writes,
                       instantiated=instantiated)
-        self._state[cls] = rec
-        self.records.append(rec)
+        self._state[cls] = record
+        self.records.append(record)
         if matched_key is not None:
             self._pop_key(matched_key)
-        return rec
+        return record
 
     def _consider(self, cls: type, constructing: bool=False) -> None:
+        """Decide whether a class can be instrumented at the current call site."""
         if cls in self._irrelevant:
             return
         try:
@@ -366,110 +370,55 @@ class Tracker:
                 self._state[cls] = None
                 continue
             self._patch(cls, instantiated=False)
-        if not self.pending and not self._has_local_classes and not self._writers:
+        if not self.pending and not self._has_local_classes and not self._class_write_monitor.has_candidates:
             self._disable()
 
     # ---- monitoring ------------------------------------------------------
 
-    def _watch_writer(self, code: CodeType) -> None:
-        if code.co_qualname not in self._writer_names or id(code) in self._writer_code:
-            return
-        writer = self._writers.get((os.path.abspath(code.co_filename), code.co_qualname))
-        if writer is None or self._tool_id is None:
-            return
-        info, writes = writer
-        offsets = self._write_offsets(code, writes)
-        self._writer_code[id(code)] = (code, info, offsets, {site[0] for site in offsets.values()})
-        if offsets:
-            sys.monitoring.set_local_events(self._tool_id, code, _EVENTS.INSTRUCTION)
-
-    @staticmethod
-    def _write_offsets(code: CodeType, writes: list[ClassWrite]) -> dict[int, InstructionSite]:
-        sites = {(line, col): (name, call) for line, col, name, call in writes}
-        offsets = {}
-        for instruction, following in pairwise(dis.get_instructions(code)):
-            position = instruction.positions
-            site = sites.get((position.lineno, position.col_offset)) if position else None
-            if site is None:
-                continue
-            name, call = site
-            if ((call and instruction.opname.startswith("CALL"))
-                    or (not call and instruction.opname == "STORE_ATTR"
-                        and instruction.argval == name)):
-                offsets[instruction.offset] = (following.offset, name, call)
-        return offsets
-
-    def _arm_write(self, frame: FrameType, info: ClassInfo, site: InstructionSite, target: object) -> None:
-        following, name, _ = site
-        if isinstance(target, type):
-            self._pending_writes[frame] = (following, target, info, name)
-
-    def _on_instruction(self, code: CodeType, offset: int) -> object:
-        _, info, offsets, successors = self._writer_code[id(code)]
-        if offset not in offsets and offset not in successors:
-            return sys.monitoring.DISABLE
-        frame = sys._getframe(1)
-        pending = self._pending_writes.pop(frame, None)
-        if pending is not None and pending[0] == offset:
-            _, target, owner, name = pending
-            self._class_writes[target, owner.file, owner.qualname, name] = (owner, name)
-        site = offsets.get(offset)
-        if site is not None and not site[2]:
-            self._arm_write(frame, info, site, frame.f_locals.get(code.co_varnames[0]))
-
-    def _on_writer_start(self, code: CodeType, offset: int) -> object:
-        self._watch_writer(code)
-        return sys.monitoring.DISABLE
-
-    def _on_writer_exception(self, code: CodeType, offset: int, exception: BaseException) -> None:
-        if id(code) in self._writer_code:
-            self._pending_writes.pop(sys._getframe(1), None)
-
-    def _on_call(self, code: CodeType, offset: int, callable_: object, arg0: object) -> None:
-        if callable_ is setattr and id(code) in self._writer_code:
-            _, info, offsets, _ = self._writer_code[id(code)]
-            site = offsets.get(offset)
-            if site is not None and site[2]:
-                self._arm_write(sys._getframe(1), info, site, arg0)
+    def _on_call(self, code: CodeType, offset: int, callable_: object, first_argument: object) -> None:
+        """Route calls to class discovery or to the class-write monitor."""
+        if callable_ is setattr:
+            self._class_write_monitor.observe_setattr(code, offset, first_argument)
         if isinstance(callable_, type):
             self._consider(callable_, constructing=True)  # class decoration has finished
-            recv = None
+            receiver = None
         else:
-            recv = getattr(callable_, "__self__", None)
-        if recv is not None:
+            receiver = getattr(callable_, "__self__", None)
+        if receiver is not None:
             # bound method: receiver is the instance or the class (classmethod)
-            self._consider(recv if isinstance(recv, type) else type(recv))
-        elif arg0 is not _MISSING:
-            if isinstance(arg0, type):
-                self._consider(arg0)                # classmethod-style
+            self._consider(receiver if isinstance(receiver, type) else type(receiver))
+        elif first_argument is not _MISSING:
+            if isinstance(first_argument, type):
+                self._consider(first_argument)                # classmethod-style
             else:
-                self._consider(type(arg0))          # method / plain call
+                self._consider(type(first_argument))          # method / plain call
         if not self._method_owners:
             return
-        func = callable_.__func__ if isinstance(callable_, MethodType) else callable_
-        if not isinstance(func, FunctionType):
+        function = callable_.__func__ if isinstance(callable_, MethodType) else callable_
+        if not isinstance(function, FunctionType):
             return
-        function_code = func.__code__
+        function_code = function.__code__
         owners = self._method_owners.get(function_code.co_qualname)
         owner_key = owners.get(os.path.abspath(function_code.co_filename)) if owners else None
         if owner_key is not None:
-            self._consider_method_owner(owner_key, func.__module__, arg0)
+            self._consider_method_owner(owner_key, function.__module__, first_argument)
 
-    def _consider_method_owner(self, owner_key: ClassKey, module: str, arg0: object) -> None:
+    def _consider_method_owner(self, owner_key: ClassKey, module: str, first_argument: object) -> None:
         """Resolve the class for static or unbound calls without a receiver."""
         owner = self._resolve((module, owner_key[1]))
         if owner is None or self._info_for(owner, pending_only=False)[1] is not self._definitions[owner_key]:
             return
         try:
-            static_call = (arg0 is _MISSING
-                           or isinstance(arg0, type)
-                           or not isinstance(arg0, owner))
+            static_call = (first_argument is _MISSING
+                           or isinstance(first_argument, type)
+                           or not isinstance(first_argument, owner))
         except TypeError:
             static_call = False
         if static_call:
             self._consider(owner)
 
     def start(self, register_exit: bool = True) -> None:
+        """Instrument loaded candidates and register monitoring for future calls."""
         if self._started:
             return
         self._started = True
@@ -479,7 +428,7 @@ class Tracker:
             if module is not None:
                 self.patch_module(module_name, module)
         sys.meta_path.insert(0, self._finder)
-        if self.pending or self._writers:
+        if self.pending or self._class_write_monitor.has_candidates:
             for tool_id in (5, 4, 3, 2, 1, 0):
                 try:
                     sys.monitoring.use_tool_id(tool_id, "unused_attributes")
@@ -490,32 +439,19 @@ class Tracker:
             if self._tool_id is not None:
                 sys.monitoring.register_callback(
                     self._tool_id, _EVENTS.CALL, self._on_call)
-                events = _EVENTS.CALL
-                if self._writers:
-                    sys.monitoring.register_callback(
-                        self._tool_id, _EVENTS.INSTRUCTION, self._on_instruction)
-                    sys.monitoring.register_callback(
-                        self._tool_id, _EVENTS.PY_START, self._on_writer_start)
-                    events |= _EVENTS.PY_START
-                    for event in (_EVENTS.RAISE, _EVENTS.RERAISE, _EVENTS.EXCEPTION_HANDLED, _EVENTS.PY_UNWIND):
-                        sys.monitoring.register_callback(self._tool_id, event, self._on_writer_exception)
-                        events |= event
-                sys.monitoring.set_events(self._tool_id, events)
+                events = self._class_write_monitor.start(self._tool_id)
+                sys.monitoring.set_events(self._tool_id, _EVENTS.CALL | events)
         if register_exit:
             atexit.register(self.report)
 
     def _disable(self) -> None:
+        """Release the monitoring slot and remove the candidate import hook."""
         if self._tool_id is not None:
             try:
                 sys.monitoring.set_events(self._tool_id, 0)
                 sys.monitoring.register_callback(
                     self._tool_id, _EVENTS.CALL, None)
-                for code, _, _, _ in self._writer_code.values():
-                    sys.monitoring.set_local_events(self._tool_id, code, 0)
-                for event in (_EVENTS.INSTRUCTION, _EVENTS.PY_START, _EVENTS.RAISE, _EVENTS.RERAISE,
-                              _EVENTS.EXCEPTION_HANDLED, _EVENTS.PY_UNWIND):
-                    sys.monitoring.register_callback(self._tool_id, event, None)
-                self._pending_writes.clear()
+                self._class_write_monitor.stop(self._tool_id)
                 sys.monitoring.free_tool_id(self._tool_id)
             except Exception:  # noqa: BLE001, S110 - teardown must never crash interpreter exit
                 pass
@@ -538,37 +474,39 @@ class Tracker:
         # inside A.__init__ matches the AST definition site regardless of the
         # actual instance class.  Combine access flags per (file, line, name).
         report = Report()
-        for rec in self.records:
-            self._report_record(report, rec)
+        for record in self.records:
+            self._report_record(report, record)
         self._report_class_writes(report)
-        report.unexercised = sorted({f"{m}.{q}" for m, q in self.pending})
+        report.unexercised = sorted({f"{module_name}.{qualified_name}" for module_name, qualified_name in self.pending})
         report.render()
         self._result = report
         return self._result
 
-    def _report_record(self, report: Report, rec: _Record) -> None:
-        cname = f"{rec.cls.__module__}.{rec.cls.__qualname__}"
-        active = rec.instantiated or bool(rec.writes)
-        (report.exercised if active else report.uninstantiated).append(cname)
-        indirect = not rec.reads.isdisjoint(_hot.INDIRECT_NAMES)
-        for name, flags in rec.counts.items():
-            site = rec.sites[name]
+    def _report_record(self, report: Report, record: _Record) -> None:
+        """Contribute one instrumented class's access evidence to the report."""
+        class_name = f"{record.cls.__module__}.{record.cls.__qualname__}"
+        active = record.instantiated or bool(record.writes)
+        (report.exercised if active else report.uninstantiated).append(class_name)
+        indirect = not record.reads.isdisjoint(_hot.INDIRECT_NAMES)
+        for name, flags in record.counts.items():
+            site = record.sites[name]
             if (site[0] in self._excluded_files or site[:2] in self._suppressed_sites
                     or site[:3] in self._suppressed_attributes):
                 continue
-            if name in rec.reads:
+            if name in record.reads:
                 flags |= _hot.READ
             if indirect:
                 flags |= _hot.INDIRECT
-            if name in rec.writes or (active and flags & _CLASS_BOUND):
+            if name in record.writes or (active and flags & _CLASS_BOUND):
                 flags |= _hot.WRITTEN
             if flags & _CLASSMETHOD_SITE:
-                report.observe((*site[:3], rec.cls.__qualname__), flags, cname)
+                report.observe((*site[:3], record.cls.__qualname__), flags, class_name)
             else:
                 report.observe(site, flags)
 
     def _report_class_writes(self, report: Report) -> None:
-        for (target, _, _, _), (info, name) in self._class_writes.items():
+        """Report confirmed classmethod writes under the receiver that performed them."""
+        for (target, _, _, _), (info, name) in self._class_write_monitor.completed_writes.items():
             site = info.written[name]
             if (site.file, site.line, site.display) in self._suppressed_attributes:
                 continue
@@ -583,6 +521,7 @@ class Tracker:
                            target_name)
 
     def report(self) -> None:
+        """Print the finalized diagnostics and any requested notes."""
         result = self.finish()
         for line in result.lines:
             print(line, flush=True)

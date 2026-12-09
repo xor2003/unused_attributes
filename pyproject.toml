@@ -62,4 +62,4 @@ extend-select = ["ANN001", "ANN002", "ANN003", "ANN2", "B", "BLE", "PIE", "PLE",
 python-version = "3.12"
 
 [tool.ty.src]
-include = ["unused_attributes", "tests", "setup.py", "test.py"]
+include = ["unused_attributes", "tests", "tools", "setup.py", "test.py"]

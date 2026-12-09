@@ -23,6 +23,7 @@ from ._static import analyze, prepare_cache
 
 
 class WorkerReport(TypedDict):
+    """Define the worker evidence consumed by the controller."""
     exercised: list[str]
     unexercised: list[str]
     uninstantiated: list[str]
@@ -37,6 +38,7 @@ _ROOT = pytest.StashKey[str]()
 def pytest_addoption(parser: pytest.Parser, pluginmanager: pytest.PytestPluginManager) -> None:
     # Explicit -p imports the module before pytest scans installed entry points.
     # Keep the historical entry point (including -p no:unused_attributes).
+    """Register the plugin's command-line options with pytest."""
     if pluginmanager.hasplugin(__name__):
         pluginmanager.set_blocked("unused_attributes")
     group = parser.getgroup("unused_attributes")
@@ -57,6 +59,7 @@ def pytest_addoption(parser: pytest.Parser, pluginmanager: pytest.PytestPluginMa
 
 
 def pytest_configure(config: pytest.Config) -> None:
+    """Create and start the tracker when unused-attribute checks are enabled."""
     if not config.getoption("--unused-attrs"):
         return
     root = config.getoption("--unused-attrs-root") or str(config.rootpath)
@@ -81,6 +84,7 @@ def pytest_configure(config: pytest.Config) -> None:
 
 @pytest.hookimpl(optionalhook=True)
 def pytest_testnodedown(node: WorkerController, error: object) -> None:
+    """Collect a finished worker's evidence or record that it is missing."""
     config = node.config
     if _WORKERS in config.stash:
         config.stash[_WORKERS].append(
@@ -88,6 +92,7 @@ def pytest_testnodedown(node: WorkerController, error: object) -> None:
 
 
 def _merge_workers(result: Report, workers: list[WorkerReport | None], root: str) -> None:
+    """Combine worker evidence and rerender the controller's report."""
     exercised = set(result.exercised)
     unexercised = set(result.unexercised)
     skipped = set(result.uninstantiated)
@@ -105,7 +110,29 @@ def _merge_workers(result: Report, workers: list[WorkerReport | None], root: str
     result.render()
 
 
+def _publish_report(config: pytest.Config, result: Report, root: str,
+                    output_directory: str | None, complete: bool) -> None:
+    """Send worker evidence to the controller and write any requested JSON report."""
+    worker_input = getattr(config, "workerinput", None)
+    worker_id = worker_input["workerid"] if worker_input is not None else "controller"
+    payload = {
+        "worker": worker_id, "complete": complete, "lines": result.lines, "notes": result.notes,
+        "exercised": result.exercised, "unexercised": result.unexercised,
+        "uninstantiated": result.uninstantiated,
+        "evidence": [[os.path.relpath(path, root), line, name, owner, flags, *([target] if target else [])]
+                     for (path, line, name, target), (owner, flags) in result.evidence.items()],
+    }
+    worker_output = getattr(config, "workeroutput", None)
+    if worker_output is not None:
+        worker_output["unused_attrs"] = payload
+    if output_directory:
+        os.makedirs(output_directory, exist_ok=True)
+        with open(os.path.join(output_directory, f"{worker_id}.json"), "w") as stream:
+            json.dump(payload, stream)
+
+
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    """Finalize the report and enforce the requested failure policy."""
     tracker = session.config.stash.get(_TRACKER, None)
     if tracker is None:
         return
@@ -119,27 +146,14 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     is_worker = hasattr(config, "workerinput")
     complete = None not in workers
     if outdir or is_worker:
-        wid = config.workerinput["workerid"] if is_worker else "controller"
-        payload = {
-            "worker": wid, "complete": complete, "lines": result.lines, "notes": result.notes,
-            "exercised": result.exercised, "unexercised": result.unexercised,
-            "uninstantiated": result.uninstantiated,
-            "evidence": [[os.path.relpath(path, root), line, name, owner, flags, *([target] if target else [])]
-                         for (path, line, name, target), (owner, flags)
-                         in result.evidence.items()],
-        }
-        if is_worker:
-            config.workeroutput["unused_attrs"] = payload
-        if outdir:
-            os.makedirs(outdir, exist_ok=True)
-            with open(os.path.join(outdir, f"{wid}.json"), "w") as fh:
-                json.dump(payload, fh)
+        _publish_report(config, result, root, outdir, complete)
     if (not is_worker and not exitstatus and (not complete or result.lines)
             and config.getoption("--unused-attrs-fail")):
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
 def pytest_terminal_summary(terminalreporter: TerminalReporter, exitstatus: int, config: pytest.Config) -> None:
+    """Display final or provisional unused-attribute findings."""
     tracker = config.stash.get(_TRACKER, None)
     if tracker is None:
         return

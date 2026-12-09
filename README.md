@@ -33,9 +33,9 @@ it against your test suite entry point or your app's main script.
 Example:
 
     $ unused_attributes test.py
-    /path/test.py:3: V101: in class C attribute 'd' was never read
-    /path/test.py:7: V101: in class C attribute 'b' was never read
-    /path/test.py:13: V101: in class C attribute 'e' was never read
+    /path/test.py:8: V101: in class Example attribute 'class_default' was never read
+    /path/test.py:14: V101: in class Example attribute 'unread_value' was never read
+    /path/test.py:20: V101: in class Example attribute 'external_value' was never read
 
 Options:
 
@@ -125,11 +125,19 @@ CI also checks workflow expressions with actionlint, validates pyproject metadat
 builds a wheel from the source distribution, and checks the wheel contents
 and rendering of the package description before testing an installed wheel.
 
+Use a docstring for every module, class and explicit function, including
+private helpers, nested callbacks and tests. Keep each class responsible for
+one part of the workflow and each function focused on one operation. Choose
+names that describe the data or role, especially where evidence is collected
+or merged. Lizard enforces the complexity limit. Whether a definition has one
+responsibility and its names read clearly are code-review checks.
+
 Run the source checks locally:
 
     ruff check .                 # style + correctness
+    python tools/check_docstrings.py
     ty check --error-on-warning  # type checking
-    lizard -C 15 -i 0 unused_attributes/ tests/ setup.py test.py -x"*_hot.c"   # complexity
+    lizard -C 15 -i 0 unused_attributes/ tests/ tools/ setup.py test.py -x"*_hot.c"   # complexity
     npx --yes basta@0.3.0 --exit-code 1 .                  # dead code (JS/TS/Python/Rust engine)
 
 ## Caveats
